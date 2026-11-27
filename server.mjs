@@ -481,6 +481,83 @@ function modelSignal(res) {
 }
 
 // The pages never need anything from elsewhere, so text from a bot or the screen can't load or run it.
+// ============================================================================
+// PROJECTS BOARD: the MausBot kanban (default http://127.0.0.1:8787, or "boardUrl" in config.json).
+// The page can't call the board itself (another origin), so the bridge reads it and approves for it.
+// "Needs you" is status "blocked", "Pending approval" is "pending". The board only approves a
+// pending card, so a Needs-you card is first moved to Pending the way Jose does it by hand.
+// ============================================================================
+const DEFAULT_BOARD_URL = "http://127.0.0.1:8787";
+const BOARD_TIMEOUT_MS = 5000;
+const BOARD_CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const BOARD_STATUSES = ["blocked", "pending"];
+
+function boardUrl(pathname) {
+  const configured = readConfig().boardUrl;
+  const base = new URL(typeof configured === "string" && configured ? configured : DEFAULT_BOARD_URL);
+  if (base.protocol !== "http:" && base.protocol !== "https:") throw new Error("boardUrl must be an http(s) address");
+  return new URL(pathname, base);
+}
+
+// One board call; resolves to the parsed JSON or throws with the board's own error text.
+async function boardCall(pathname, body) {
+  let res;
+  try {
+    res = await fetch(boardUrl(pathname), {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(BOARD_TIMEOUT_MS)
+    });
+  } catch (err) {
+    throw new Error(`The board isn't answering (${err.cause?.code || err.name || err.message})`);
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Board said ${res.status}: ${data?.error || res.statusText}`);
+  return data;
+}
+
+function boardCard(task) {
+  const log = Array.isArray(task.log) ? task.log : [];
+  const last = log.at(-1);
+  return {
+    id: String(task.id),
+    title: String(task.title || "Untitled"),
+    project: String(task.project || ""),
+    status: task.status,
+    priority: String(task.priority || ""),
+    note: last ? String(last.text || "").slice(0, 200) : "",
+    noteBy: last ? String(last.by || "") : ""
+  };
+}
+
+async function readBoard() {
+  const tasks = await boardCall("/api/tasks");
+  if (!Array.isArray(tasks)) throw new Error("The board answered with something that isn't a card list");
+  const cards = tasks.filter((t) => t && BOARD_STATUSES.includes(t.status)).map(boardCard);
+  // Needs you first, then Pending approval; each in the board's own order.
+  cards.sort((a, b) => BOARD_STATUSES.indexOf(a.status) - BOARD_STATUSES.indexOf(b.status));
+  return { needsYou: cards.filter((c) => c.status === "blocked").length, cards };
+}
+
+async function approveBoardCard(id) {
+  if (typeof id !== "string" || !BOARD_CARD_ID.test(id)) throw new Error("That isn't a board card id");
+  const card = await boardCall(`/api/tasks/${id}`);
+  const moved = card.status === "blocked";
+  if (moved) {
+    await boardCall(`/api/tasks/${id}/update`, { by: "Jose", status: "pending", note: "Moved by hand: Needs you → Pending approval" });
+  } else if (card.status !== "pending") {
+    throw new Error(`This card is already ${card.status}`);
+  }
+  try {
+    return boardCard(await boardCall(`/api/tasks/${id}/approve`, { by: "Jose" }));
+  } catch (err) {
+    // A refused approve leaves the card where it was, not half-moved.
+    if (moved) await boardCall(`/api/tasks/${id}/update`, { by: "Jose", status: "blocked", note: "Approve failed; moved back to Needs you" }).catch(() => {});
+    throw err;
+  }
+}
+
 const PAGE_POLICY =
   "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -925,6 +1002,23 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "GET" && pathname === "/api/bootstrap") {
       return sendJson(res, 200, getBootstrapData(), cors);
+    }
+
+    if (req.method === "GET" && pathname === "/api/board") {
+      try {
+        return sendJson(res, 200, { ok: true, ...(await readBoard()) }, cors);
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err.message }, cors);
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/api/board/approve") {
+      const body = await readJsonBody(req);
+      try {
+        return sendJson(res, 200, { ok: true, card: await approveBoardCard(body?.id) }, cors);
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err.message }, cors);
+      }
     }
 
     if (req.method === "POST" && pathname === "/api/select-bot") {

@@ -23,6 +23,12 @@
           </span>
           <span class="collapsed-notch-slot" aria-hidden="true"></span>
           <span class="collapsed-wing collapsed-wing-right">
+            <!-- Projects board: "⚠️ N Needs you" while cards wait on Jose; tap to list them -->
+            <span id="collapsed-board" class="collapsed-board" title="Open the cards that need you" hidden>
+              <span class="collapsed-board-icon" aria-hidden="true">⚠️</span>
+              <span id="collapsed-board-count" class="collapsed-board-count"></span>
+              <span class="collapsed-board-label">Needs you</span>
+            </span>
             <!-- While bots work: spinner + "working · N min" (+N more); then ✅ or ⚠️ when they finish -->
             <span id="collapsed-activity" class="collapsed-activity" hidden>
               <span class="collapsed-spinner" aria-hidden="true"></span>
@@ -115,6 +121,18 @@
             <div id="event-detail" class="event-detail" hidden></div>
             <button id="event-open-link" class="chip chip-primary event-open-link" type="button" hidden></button>
             <button id="calendar-privacy" class="chip calendar-privacy" type="button" hidden>Open System Settings</button>
+          </div>
+
+          <!-- Projects board cards that need Jose (Needs you, then Pending approval) -->
+          <div id="board-view" class="transcript-view" hidden>
+            <div class="result-header">
+              <span class="result-title">Projects board</span>
+              <span id="board-summary" class="board-summary"></span>
+              <span class="result-spacer"></span>
+              <button id="board-refresh" class="result-btn" type="button" title="Read the board again">Refresh</button>
+              <button id="board-close" class="result-btn result-close" type="button" title="Close (Esc)">✕</button>
+            </div>
+            <div id="board-list" class="transcript-list"></div>
           </div>
 
           <!-- Bottom row: < (prev bot) | tap-to-type | > (next bot) -->

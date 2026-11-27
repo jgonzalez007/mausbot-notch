@@ -82,6 +82,79 @@ try {
     await sleep(100);
   }
 
+  // --- Projects board: badge count and approve, against a fake board ---
+  const cards = () => [
+    { id: "nb1", title: "Turn on Accessibility", status: "blocked", project: "MausBot Notch", priority: "high", log: [{ by: "MausBot", text: "Created" }, { by: "MausBot", text: "Needs you" }] },
+    { id: "p1", title: "Pending one", status: "pending", project: "Rentals", log: [{ by: "Jose", text: "Created" }] },
+    { id: "d1", title: "Done one", status: "done", log: [] },
+    { id: "nb2", title: "Second blocked", status: "blocked", log: [] },
+    { id: "stuck", title: "Board refuses", status: "pending", log: [] },
+    { id: "stuckb", title: "Blocked and refused", status: "blocked", log: [] }
+  ];
+  const board = { tasks: cards(), calls: [] };
+  const boardApi = await listen((req, res, body) => {
+    board.calls.push(`${req.method} ${req.url}${body ? ` ${JSON.stringify(body)}` : ""}`);
+    if (req.url === "/api/tasks") return json(res, 200, board.tasks);
+    const [, , , id, action] = req.url.split("/");
+    const t = board.tasks.find((x) => x.id === id);
+    if (!t) return json(res, 404, { error: "not found" });
+    if (!action) return json(res, 200, t);
+    if (action === "update") { t.status = body.status; t.log.push({ by: body.by, text: body.note }); return json(res, 200, t); }
+    if (action === "approve") {
+      if (id.startsWith("stuck") || t.status !== "pending") return json(res, 409, { error: "only pending tasks can be approved" });
+      t.status = "approved"; t.log.push({ by: body.by, text: "Approved" }); return json(res, 200, t);
+    }
+    json(res, 404, { error: "unknown action" });
+  });
+  fs.writeFileSync(CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(CONFIG, "utf8")), boardUrl: boardApi.url }));
+  const read = await api("/api/board").then((r) => r.json());
+  assert.equal(read.ok, true);
+  assert.equal(read.needsYou, 3);
+  assert.deepEqual(read.cards.map((c) => [c.id, c.status]), [["nb1", "blocked"], ["nb2", "blocked"], ["stuckb", "blocked"], ["p1", "pending"], ["stuck", "pending"]]);
+  assert.deepEqual(read.cards[0], { id: "nb1", title: "Turn on Accessibility", project: "MausBot Notch", status: "blocked", priority: "high", note: "Needs you", noteBy: "MausBot" });
+  ok("the board badge counts Needs-you cards and lists them before Pending approval");
+
+  board.calls = [];
+  let approved = await post("/api/board/approve", { id: "nb1" });
+  assert.equal(approved.ok, true);
+  assert.equal(approved.card.status, "approved");
+  assert.deepEqual(board.calls, [
+    "GET /api/tasks/nb1",
+    'POST /api/tasks/nb1/update {"by":"Jose","status":"pending","note":"Moved by hand: Needs you → Pending approval"}',
+    'POST /api/tasks/nb1/approve {"by":"Jose"}'
+  ]);
+  ok("approving a Needs-you card moves it to Pending by hand, then approves it as Jose");
+
+  board.calls = [];
+  approved = await post("/api/board/approve", { id: "p1" });
+  assert.equal(approved.ok, true);
+  assert.deepEqual(board.calls, ["GET /api/tasks/p1", 'POST /api/tasks/p1/approve {"by":"Jose"}']);
+  assert.equal((await api("/api/board").then((r) => r.json())).needsYou, 2);
+  ok("a Pending card is approved directly, and the count follows the board");
+
+  board.calls = [];
+  assert.match((await post("/api/board/approve", { id: "stuck" })).error, /Board said 409: only pending tasks can be approved/);
+  assert.match((await post("/api/board/approve", { id: "d1" })).error, /already done/);
+  assert.match((await post("/api/board/approve", { id: "stuckb" })).error, /Board said 409/);
+  assert.equal(board.tasks.find((t) => t.id === "stuckb").status, "blocked");
+  assert.equal(board.tasks.find((t) => t.id === "stuckb").log.at(-1).text, "Approve failed; moved back to Needs you");
+  assert.match((await post("/api/board/approve", { id: "gone" })).error, /Board said 404: not found/);
+  assert.ok(!board.calls.some((c) => c.startsWith("POST /api/tasks/d1")), "a done card is never posted to");
+  for (const id of ["../tasks", "a/b", "", 7, null]) {
+    const before = board.calls.length;
+    assert.match((await post("/api/board/approve", { id })).error, /isn't a board card id/);
+    assert.equal(board.calls.length, before);
+  }
+  ok("the board's own error text comes back, a refused card goes back to Needs you, and odd ids never reach the board");
+
+  boardApi.server.closeAllConnections();
+  await new Promise((r) => boardApi.server.close(r));
+  const down = await api("/api/board").then((r) => r.json());
+  assert.equal(down.ok, false);
+  assert.match(down.error, /isn't answering/);
+  ok("a board that is down answers ok:false instead of hanging");
+  writeConfig({ openaiUrl: `${modelApi.url}/v1`, model: "m" });
+
   // --- Polling ---
   bot.onGet = (res) => json(res, 202, { status: "working", thread: "t1" });
   setPending();

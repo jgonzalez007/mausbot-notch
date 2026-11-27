@@ -355,6 +355,46 @@ body.browser-preview {
   display: none !important;
 }
 
+/* Projects board badge: "⚠️ N Needs you", hugging the notch on the right. */
+.collapsed-board {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+  font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.collapsed-board:hover {
+  background: rgba(251, 191, 36, 0.28);
+}
+
+.collapsed-board-icon {
+  font-size: 10px;
+}
+
+.collapsed-board[hidden],
+.notch-pouch[data-expanded="true"] .collapsed-board,
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-board-label {
+  display: none !important;
+}
+
+/* Room for the badge beside the clock, and for the badge (count only) beside a working bot. */
+.notch-pouch[data-expanded="false"][data-board="true"] {
+  --wing-width: 172px;
+}
+
+.notch-pouch[data-expanded="false"][data-board="true"]:not([data-activity="none"]) {
+  --wing-width: 200px;
+}
+
 /* Collapsed pill clock: small, monospaced, subtle */
 .collapsed-clock {
   font-size: 10px;
@@ -689,6 +729,15 @@ body.browser-preview {
   height: 480px;
 }
 
+.notch-pouch[data-expanded="true"][data-view="board"] {
+  width: 560px;
+  height: 400px;
+}
+
+.notch-pouch[data-view="board"] .bot-title-block,
+.notch-pouch[data-view="board"] .action-chips,
+.notch-pouch[data-view="board"] .stop-area,
+.notch-pouch[data-view="board"] .bottom-nav-row,
 .notch-pouch[data-view="transcript"] .bot-title-block,
 .notch-pouch[data-view="transcript"] .action-chips,
 .notch-pouch[data-view="calendar"] .bot-title-block,
@@ -1006,4 +1055,63 @@ body.browser-preview {
   grid-column: 2;
   font-size: 10px;
   color: var(--text-muted);
+}
+
+/* Projects board list */
+.board-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.board-card {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 7px 10px;
+  border-left: 3px solid #fbbf24;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.board-card[data-status="pending"] {
+  border-left-color: rgba(255, 255, 255, 0.35);
+}
+
+.board-card-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.board-card-meta,
+.board-card-note {
+  grid-column: 1;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.board-card-note {
+  color: var(--text-muted);
+}
+
+.board-card-error {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: #f87171;
+  overflow-wrap: anywhere;
+}
+
+.board-approve {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  white-space: nowrap;
+}
+
+.board-approve[data-confirm="true"] {
+  background: #fbbf24;
 }

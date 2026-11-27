@@ -22,6 +22,51 @@ check($("#collapsed-name").getBoundingClientRect().right <= notchLeft + 0.5, "th
 check($("#collapsed-clock").getBoundingClientRect().left >= notchRight - 0.5, "the clock stays right of the camera notch");
 ok("the closed notch lines up with the hardware notch and nothing hangs below it");
 
+// --- Projects board: "⚠️ N Needs you" on the closed notch, tap for the cards with Approve ---
+const badge = () => $("#collapsed-board");
+await until(() => visible(badge()) && $("#collapsed-board-count").textContent === "3", "the board badge counts the 3 Needs-you cards");
+check(visible($(".collapsed-board-label")) && badge().textContent.includes("Needs you"), "the badge says Needs you");
+{
+  const p = $("#notch-pouch").getBoundingClientRect();
+  const left = p.left + (p.width - notchW) / 2;
+  check(Math.abs(p.height - notchH) < 0.5 && Math.abs(p.top) < 0.5, "the notch with a badge stays inside the menu bar");
+  check(badge().getBoundingClientRect().left >= left + notchW - 0.5, "the badge stays right of the camera notch");
+  check(visible($("#collapsed-clock")) && $("#collapsed-clock").getBoundingClientRect().right <= p.right + 0.5, "the clock still fits beside the badge");
+  check($("#collapsed-name").getBoundingClientRect().right <= left + 0.5, "the bot's name stays left of the camera notch");
+}
+await shot("0-board-badge");
+await press("#collapsed-board");
+await until(() => $("#notch-pouch").dataset.view === "board" && $("#notch-pouch").dataset.expanded === "true", "tapping the badge opens the board list");
+const boardRows = () => [...document.querySelectorAll("#board-list .board-card")];
+await until(() => boardRows().length === 4, "the 3 Needs-you cards and the Pending one are listed");
+check(boardRows().map((r) => r.dataset.status).join() === "blocked,blocked,blocked,pending", "Needs you comes before Pending approval");
+check(boardRows()[0].textContent.includes("Turn on Accessibility") && boardRows()[0].textContent.includes("MausBot Notch") && boardRows()[0].textContent.includes("MausBot: Needs you"), "a card shows its title, project and latest note");
+check(boardRows()[3].querySelector(".board-card-title").textContent === "Pending card <b>", "card text is shown as text, not markup");
+check($("#board-summary").textContent === "3 need you · 1 pending", `the summary counts both (${$("#board-summary").textContent})`);
+await shot("0-board-list");
+const approveOf = (id) => $(`#board-list .board-card[data-id="${id}"] .board-approve`);
+await press(approveOf("acc"));
+await until(() => approveOf("acc").textContent === "Confirm: start work", "the first tap asks to confirm");
+check(boardRows().length === 4, "one tap approves nothing");
+await shot("0-board-confirm");
+await press(approveOf("acc"));
+await until(() => !approveOf("acc") && boardRows().length === 3, "the confirmed card leaves the list");
+await until(() => $("#board-summary").textContent === "2 need you · 1 pending", "the summary follows");
+await press(approveOf("stuck"));
+await press(approveOf("stuck"));
+await until(() => $('#board-list .board-card[data-id="stuck"] .board-card-error')?.textContent.includes("Board said 409: only pending tasks can be approved"), "a refused approve shows the board's error");
+check($('#board-list .board-card[data-id="stuck"]').dataset.status === "blocked" && $("#board-summary").textContent === "2 need you · 1 pending", "a refused card stays in Needs you");
+await shot("0-board-error");
+await press(approveOf("gem"));
+await press("#board-refresh");
+await until(() => approveOf("gem")?.textContent === "Confirm: start work", "a refresh keeps a confirm that is waiting");
+await press("#board-close");
+check($("#notch-pouch").dataset.view === "default", "✕ closes the board list");
+await collapse();
+await until(() => $("#collapsed-board-count").textContent === "2" && visible(badge()), "the badge shows the new count");
+check(!visible($("#board-view")), "the board list is gone once closed");
+ok("board badge, list, confirm-then-approve, the board's error and refresh");
+
 await press("#collapsed-bar");
 for (const sel of ["[data-task=summarize]", "[data-task=proofread]", "#rewrite-chip", "#calendar-chip", "#transcript-chip"]) check(visible($(sel)), `${sel} shows when the notch opens`);
 await shot("1-open");
@@ -298,6 +343,7 @@ check(Math.abs(busy.height - notchH) < 0.5 && Math.abs(busy.top) < 0.5, "the wor
 check($("#collapsed-name").getBoundingClientRect().right <= busyNotchLeft + 0.5, "the working bot's name stays left of the camera notch");
 check($("#collapsed-activity").getBoundingClientRect().left >= busyNotchLeft + notchW - 0.5, "the progress stays right of the camera notch");
 check($("#collapsed-activity").getBoundingClientRect().right <= busy.right + 0.5, "the progress fits in its wing");
+check(visible(badge()) && !visible($(".collapsed-board-label")) && badge().getBoundingClientRect().right <= $("#collapsed-activity").getBoundingClientRect().left + 0.5, "the board count stays beside the progress, without its label");
 await shot("8-working");
 const realNow = Date.now;
 Date.now = () => realNow() + 4 * 60000 + 5000;

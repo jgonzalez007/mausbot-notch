@@ -32,13 +32,16 @@ const state = {
   selectedBotId: null,
   status: "idle",
   statusCaption: "",
-  view: "default", // "default" | "transcript" | "calendar"
+  view: "default", // "default" | "transcript" | "calendar" | "board"
   transcript: { botId: null, entries: [] },
   // date is a local "YYYY-MM-DD"; openId is the event whose details are showing; linkError is about that event's link
   calendar: { date: "", status: "loading", events: [], error: "", openId: null, linkError: "" },
   sends: {}, // bot id -> when the message being sent was sent (ms); also identifies that send
   finished: {}, // bot id -> { outcome: "done" | "failed" | "timeout", atMs }: shown as ✅ / ⚠️ on the closed notch
-  stopping: new Set() // bot ids whose wait the user is ending: that is not a finish
+  stopping: new Set(), // bot ids whose wait the user is ending: that is not a finish
+  // Projects board: status "loading" | "ok" | "error". confirmId is the card whose Approve was tapped once,
+  // busyId the one being approved; errors holds the board's answer for a card whose approve failed.
+  board: { status: "loading", needsYou: 0, cards: [], error: "", confirmId: null, busyId: null, errors: {} }
 };
 
 const dom = {
@@ -97,7 +100,14 @@ const dom = {
   collapsedActivity: document.getElementById("collapsed-activity"),
   collapsedActivityIcon: document.getElementById("collapsed-activity-icon"),
   collapsedActivityText: document.getElementById("collapsed-activity-text"),
-  collapsedActivityMore: document.getElementById("collapsed-activity-more")
+  collapsedActivityMore: document.getElementById("collapsed-activity-more"),
+  collapsedBoard: document.getElementById("collapsed-board"),
+  collapsedBoardCount: document.getElementById("collapsed-board-count"),
+  boardView: document.getElementById("board-view"),
+  boardSummary: document.getElementById("board-summary"),
+  boardRefresh: document.getElementById("board-refresh"),
+  boardClose: document.getElementById("board-close"),
+  boardList: document.getElementById("board-list")
 };
 
 function findBot(botId) {
@@ -218,6 +228,7 @@ function renderPouch() {
   renderResult();
   renderTranscript();
   renderCalendar();
+  renderBoard();
   renderStopArea();
   if (!bot) {
     dom.botNameLabel.textContent = "No bots yet. Add one in Settings.";
@@ -539,6 +550,7 @@ function endPeek() {
 function renderUnread() {
   const peeking = state.expanded ? null : findBot(state.peekBotId);
   const active = renderActivity();
+  renderBoardBadge();
   const bot = peeking || active || getSelectedBot();
   const ownColor = bot && bot !== getSelectedBot();
   const count = bot?.unreadCount || 0;
@@ -990,8 +1002,153 @@ dom.eventBack.addEventListener("click", () => openEvent(null));
 dom.eventOpenLink.addEventListener("click", () => openEventLink(state.calendar.openId));
 dom.calendarPrivacy.addEventListener("click", () => postNativeMessage({ type: "openCalendarPrivacy" }));
 
+// ============================================================================
+// PROJECTS BOARD: "⚠️ N Needs you" on the closed notch; tap it for the cards with Approve.
+// The bridge reads the board (GET /api/board) about every 30 s. A board that doesn't answer
+// just hides the badge. Approve takes a second tap because it starts bot work.
+// ============================================================================
+const BOARD_POLL_MS = 30_000;
+const BOARD_CONFIRM_MS = 5000;
+const BOARD_STATUS_LABELS = { blocked: "Needs you", pending: "Pending approval" };
+let boardConfirmTimer = null;
+let boardReading = null;
+
+function refreshBoard() {
+  boardReading ??= apiFetch("/api/board")
+    .then((r) => r.json())
+    .catch((err) => ({ ok: false, error: err.message }))
+    .then((data) => {
+      const board = state.board;
+      if (data.ok && Array.isArray(data.cards)) {
+        Object.assign(board, { status: "ok", needsYou: data.needsYou || 0, cards: data.cards, error: "" });
+        const ids = new Set(data.cards.map((c) => c.id));
+        if (!ids.has(board.confirmId)) board.confirmId = null;
+        for (const id of Object.keys(board.errors)) if (!ids.has(id)) delete board.errors[id];
+      } else {
+        Object.assign(board, { status: "error", needsYou: 0, error: data.error || "Couldn't read the board." });
+      }
+    })
+    .finally(() => {
+      boardReading = null;
+      renderBoardBadge();
+      renderBoard();
+    });
+  return boardReading;
+}
+
+function renderBoardBadge() {
+  const count = state.board.needsYou;
+  const show = !state.expanded && count > 0;
+  dom.pouch.dataset.board = String(show);
+  dom.collapsedBoard.hidden = !show;
+  dom.collapsedBoardCount.textContent = count > 99 ? "99+" : String(count);
+  dom.collapsedBoard.title = `${count} card${count === 1 ? "" : "s"} on the projects board need${count === 1 ? "s" : ""} you`;
+}
+
+function openBoard() {
+  state.view = "board";
+  state.board.confirmId = null;
+  dom.boardList.dataset.shown = "";
+  if (!state.expanded) setExpanded(true);
+  renderPouch();
+  refreshBoard();
+}
+
+function boardRow(card) {
+  const board = state.board;
+  const row = document.createElement("div");
+  row.className = "board-card";
+  row.dataset.status = card.status;
+  row.dataset.id = card.id;
+  const title = document.createElement("span");
+  title.className = "board-card-title";
+  title.textContent = card.title;
+  const meta = document.createElement("span");
+  meta.className = "board-card-meta";
+  meta.textContent = [BOARD_STATUS_LABELS[card.status] || card.status, card.project, card.priority === "high" ? "high priority" : ""].filter(Boolean).join(" · ");
+  row.append(title, meta);
+  if (card.note) {
+    const note = document.createElement("span");
+    note.className = "board-card-note";
+    note.textContent = card.noteBy ? `${card.noteBy}: ${card.note}` : card.note;
+    row.append(note);
+  }
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.className = "chip chip-primary board-approve";
+  const confirming = board.confirmId === card.id;
+  approve.dataset.confirm = String(confirming);
+  approve.disabled = Boolean(board.busyId);
+  approve.textContent = board.busyId === card.id ? "Approving…" : confirming ? "Confirm: start work" : "Approve";
+  approve.title = confirming ? "Tap again: the board sends this card to MausBot and bot work starts" : "Approve this card (asks once more)";
+  approve.addEventListener("click", () => tapApprove(card.id));
+  row.append(approve);
+  if (board.errors[card.id]) {
+    const error = document.createElement("span");
+    error.className = "board-card-error";
+    error.textContent = `⚠️ ${board.errors[card.id]}`;
+    row.append(error);
+  }
+  return row;
+}
+
+async function tapApprove(id) {
+  const board = state.board;
+  if (board.busyId) return;
+  clearTimeout(boardConfirmTimer);
+  if (board.confirmId !== id) {
+    board.confirmId = id;
+    delete board.errors[id];
+    boardConfirmTimer = setTimeout(() => {
+      if (board.confirmId === id) board.confirmId = null;
+      renderBoard();
+    }, BOARD_CONFIRM_MS);
+    return renderBoard();
+  }
+  board.confirmId = null;
+  board.busyId = id;
+  renderBoard();
+  const res = await apiFetch("/api/board/approve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id })
+  })
+    .then((r) => r.json())
+    .catch((err) => ({ ok: false, error: err.message }));
+  board.busyId = null;
+  if (!res.ok) board.errors[id] = res.error || "The board didn't approve this card.";
+  await refreshBoard();
+}
+
+function renderBoard() {
+  const show = shownView() === "board";
+  dom.boardView.hidden = !show;
+  if (!show) return;
+  const { status, cards, error, needsYou, confirmId, busyId, errors } = state.board;
+  const pending = cards.length - needsYou;
+  dom.boardSummary.textContent = status === "ok" ? `${needsYou} need${needsYou === 1 ? "s" : ""} you · ${pending} pending` : "";
+  dom.boardRefresh.disabled = Boolean(boardReading);
+  // Rebuilt only when something changed, so a tap isn't lost to a redraw.
+  const key = JSON.stringify([status, error, cards, confirmId, busyId, errors]);
+  if (dom.boardList.dataset.shown === key) return;
+  dom.boardList.dataset.shown = key;
+  if (status === "ok" && cards.length) return dom.boardList.replaceChildren(...cards.map(boardRow));
+  const message = document.createElement("div");
+  message.className = "transcript-empty";
+  message.textContent = status === "loading" ? "Reading the board…" : status === "error" ? error : "Nothing on the board needs you.";
+  dom.boardList.replaceChildren(message);
+}
+
+dom.collapsedBoard.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openBoard();
+});
+dom.boardRefresh.addEventListener("click", () => refreshBoard());
+dom.boardClose.addEventListener("click", closeView);
+
 // ← and →: another day in the calendar (← goes back from an event), another bot everywhere else.
 function arrow(delta) {
+  if (shownView() === "board") return;
   if (shownView() === "calendar" && shownEvent()) {
     if (delta < 0) openEvent(null);
   } else if (shownView() === "calendar") stepCalendar(delta);
@@ -1103,7 +1260,7 @@ window.addEventListener("keydown", (e) => {
   } else if (e.key === "ArrowRight") {
     e.preventDefault();
     arrow(1);
-  } else if (shownView() !== "calendar" && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  } else if (!["calendar", "board"].includes(shownView()) && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     setTypingMode(true, e.key);
   }
@@ -1611,6 +1768,8 @@ async function init() {
   postNativeMessage({ type: "requestNotchGeometry" });
   connectEvents();
   setInterval(refreshBootstrap, 8000);
+  refreshBoard();
+  setInterval(refreshBoard, BOARD_POLL_MS);
 }
 
 init();
