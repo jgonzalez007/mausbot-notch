@@ -9,7 +9,7 @@
   <body>
     <div id="notch-stage" class="notch-stage">
       <!-- Single U-shaped black Notch pouch (starts collapsed, expands downward on click or the shortcut) -->
-      <div id="notch-pouch" class="notch-pouch" data-expanded="false" data-status="idle" data-typing="false">
+      <div id="notch-pouch" class="notch-pouch" data-expanded="false" data-status="idle" data-typing="false" data-activity="none">
         <!-- BOT IDENTITY BAR — visible in both collapsed and expanded states -->
         <!-- In collapsed: two wings beside the hardware notch, inside the menu bar, clickable to expand -->
         <!-- In expanded: sits at the top of the pouch as a non-interactive label -->
@@ -23,6 +23,13 @@
           </span>
           <span class="collapsed-notch-slot" aria-hidden="true"></span>
           <span class="collapsed-wing collapsed-wing-right">
+            <!-- While bots work: spinner + "working · N min" (+N more); then ✅ or ⚠️ when they finish -->
+            <span id="collapsed-activity" class="collapsed-activity" hidden>
+              <span class="collapsed-spinner" aria-hidden="true"></span>
+              <span id="collapsed-activity-icon" class="collapsed-activity-icon"></span>
+              <span id="collapsed-activity-text" class="collapsed-activity-text"></span>
+              <span id="collapsed-activity-more" class="collapsed-activity-more" hidden></span>
+            </span>
             <span id="collapsed-unread" class="collapsed-unread" hidden></span>
             <span id="collapsed-dot" class="collapsed-dot" aria-hidden="true"></span>
             <span id="collapsed-clock" class="collapsed-clock"></span>

@@ -86,6 +86,11 @@ body.browser-preview {
   --wing-width: 150px;
 }
 
+/* A bot working, or one that just finished: room for "working · N min", still in the menu bar. */
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) {
+  --wing-width: 150px;
+}
+
 /* A reply that just landed: wider wings for a few seconds, still closed. */
 .notch-pouch[data-expanded="false"][data-peek="true"] {
   --wing-width: 160px;
@@ -277,6 +282,77 @@ body.browser-preview {
 @keyframes pulseDot {
   0%, 100% { opacity: 0.35; transform: scale(0.9); }
   50% { opacity: 1; transform: scale(1.15); }
+}
+
+/* Live progress on the closed notch: spinner while working, ✅ / ⚠️ when done. */
+.collapsed-activity {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.collapsed-activity[hidden],
+.notch-pouch[data-expanded="true"] .collapsed-activity {
+  display: none !important;
+}
+
+.collapsed-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  border-top-color: var(--activity-ink, var(--bot-ink));
+  flex-shrink: 0;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.collapsed-activity-icon {
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.collapsed-activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.collapsed-activity-more {
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
+  font: 600 10px/14px -apple-system, BlinkMacSystemFont, sans-serif;
+  flex-shrink: 0;
+}
+
+.collapsed-activity-more[hidden],
+.notch-pouch:not([data-activity="working"]) .collapsed-spinner,
+.notch-pouch[data-activity="working"] .collapsed-activity-icon {
+  display: none;
+}
+
+.notch-pouch[data-activity="failed"] .collapsed-activity-text,
+.notch-pouch[data-activity="timeout"] .collapsed-activity-text {
+  color: #f87171;
+}
+
+/* The activity takes the clock's place, and a working bot's old reply preview and count step aside. */
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-clock,
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-dot,
+.notch-pouch[data-expanded="false"][data-activity="working"] .collapsed-unread,
+.notch-pouch[data-expanded="false"][data-activity="working"] .collapsed-preview {
+  display: none !important;
 }
 
 /* Collapsed pill clock: small, monospaced, subtle */

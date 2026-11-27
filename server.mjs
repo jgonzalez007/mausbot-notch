@@ -219,7 +219,7 @@ async function pollPendingBotOnce(bot, minGapMs) {
   freshEntry.pending = false;
   freshEntry.pendingSinceMs = null;
   freshEntry.backoffUntilMs = null;
-  pushMessage(freshEntry, "assistant", result.ok ? result.reply || "" : `⚠️ ${result.error}`);
+  pushMessage(freshEntry, "assistant", result.ok ? result.reply || "" : `⚠️ ${result.error}`, { error: !result.ok });
   writeState(fresh);
   return "reply";
 }
@@ -240,7 +240,7 @@ async function pollPendingThreads() {
 
     if ((await pollPendingBot(bot, BACKGROUND_POLL_GAP_MS)) === "reply") {
       const last = readState().bots[bot.id]?.messages.at(-1);
-      broadcastEvent({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120) });
+      broadcastEvent({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120), failed: Boolean(last?.error) });
     }
   }
 }
@@ -349,13 +349,15 @@ function botState(state, botId) {
   return state.bots[botId];
 }
 
-function pushMessage(entry, role, text) {
+// error marks an assistant message that says the bot failed, so the notch can show ⚠️ instead of ✅.
+function pushMessage(entry, role, text, { error = false } = {}) {
   entry.messages.push({
     id: crypto.randomUUID(),
     role,
     text,
     timestampMs: Date.now(),
-    unread: role === "assistant"
+    unread: role === "assistant",
+    ...(error ? { error: true } : {})
   });
   if (entry.messages.length > MAX_MESSAGES_PER_BOT) {
     entry.messages.splice(0, entry.messages.length - MAX_MESSAGES_PER_BOT);
@@ -506,6 +508,8 @@ function getBootstrapData() {
       presets: presetsForBot(config, b.id),
       unreadCount: messages.filter((m) => m.unread).length,
       lastReplyPreview: String(lastReply?.text || "").replace(/\s+/g, " ").trim().slice(0, 80),
+      lastReplyFailed: Boolean(lastReply?.error),
+      lastReplyAtMs: lastReply?.timestampMs ?? null,
       waitingSinceMs: sendsInFlight.get(b.id)?.startedMs ?? (entry?.pending ? entry.pendingSinceMs || Date.now() : null)
     };
   });
@@ -1010,7 +1014,7 @@ const server = http.createServer(async (req, res) => {
           freshEntry.pending = false;
           freshEntry.pendingSinceMs = null;
         }
-        pushMessage(freshEntry, "assistant", `⚠️ ${result.error}`);
+        pushMessage(freshEntry, "assistant", `⚠️ ${result.error}`, { error: true });
         writeState(freshState);
         return sendJson(res, 200, { ok: true, status: "error" }, cors);
       }

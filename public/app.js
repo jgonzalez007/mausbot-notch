@@ -36,7 +36,9 @@ const state = {
   transcript: { botId: null, entries: [] },
   // date is a local "YYYY-MM-DD"; openId is the event whose details are showing; linkError is about that event's link
   calendar: { date: "", status: "loading", events: [], error: "", openId: null, linkError: "" },
-  sends: {} // bot id -> when the message being sent was sent (ms); also identifies that send
+  sends: {}, // bot id -> when the message being sent was sent (ms); also identifies that send
+  finished: {}, // bot id -> { outcome: "done" | "failed" | "timeout", atMs }: shown as ✅ / ⚠️ on the closed notch
+  stopping: new Set() // bot ids whose wait the user is ending: that is not a finish
 };
 
 const dom = {
@@ -91,7 +93,11 @@ const dom = {
   resultReplace: document.getElementById("result-replace"),
   refineChips: document.getElementById("refine-chips"),
   resultFooter: document.getElementById("result-footer"),
-  collapsedClock: document.getElementById("collapsed-clock")
+  collapsedClock: document.getElementById("collapsed-clock"),
+  collapsedActivity: document.getElementById("collapsed-activity"),
+  collapsedActivityIcon: document.getElementById("collapsed-activity-icon"),
+  collapsedActivityText: document.getElementById("collapsed-activity-text"),
+  collapsedActivityMore: document.getElementById("collapsed-activity-more")
 };
 
 function findBot(botId) {
@@ -154,6 +160,7 @@ function setExpanded(expanded, { passive = false } = {}) {
   state.passive = next && passive;
   dom.pouch.dataset.expanded = String(next);
   if (next) {
+    if (!passive) clearFinished();
     endPeek();
     refreshBootstrap();
     showDeferredReply();
@@ -163,6 +170,7 @@ function setExpanded(expanded, { passive = false } = {}) {
     closeResult();
     showRewriteMenu(false);
     closeView();
+    renderUnread();
   }
   reportHitRectToNative();
   let steps = 0;
@@ -176,6 +184,7 @@ function setExpanded(expanded, { passive = false } = {}) {
 function takeKeyboard() {
   if (!state.passive) return;
   state.passive = false;
+  clearFinished();
   reportHitRectToNative();
   showUnread();
 }
@@ -309,8 +318,12 @@ function handleServerEvent(evt) {
   if (!evt || typeof evt !== "object" || !evt.type) return;
 
   const isCurrent = evt.botId ? evt.botId === state.selectedBotId : true;
+  const wasWaiting = Boolean(waitingSince(findBot(evt.botId)));
   if (evt.type === "status") setWaiting(evt.botId, findBot(evt.botId)?.waitingSinceMs || Date.now());
   if (evt.type === "reply" || evt.type === "timeout") setWaiting(evt.botId, null);
+  if (evt.type === "reply" && wasWaiting) finishWork(evt.botId, evt.failed ? "failed" : "done");
+  if (evt.type === "timeout" && wasWaiting) finishWork(evt.botId, "timeout");
+  if (evt.type === "status" || evt.type === "reply" || evt.type === "timeout") renderUnread();
 
   // Don't let bot events overwrite an open result card or a draft being written.
   // A reply that lands meanwhile is shown when the card closes or the notch next opens.
@@ -391,6 +404,7 @@ async function sendMessage(text) {
   if (sendRes.status === "stopped") return;
   const stillWorking = sendRes.ok && sendRes.status !== "done" && sendRes.status !== "error";
   if (stillWorking) setWaiting(bot.id, startedMs);
+  else finishWork(bot.id, sendRes.ok && sendRes.status === "done" ? "done" : "failed");
   // The user moved on to another bot: its reply shows up there as unread.
   if (state.selectedBotId !== bot.id) {
     refreshBootstrap();
@@ -453,7 +467,10 @@ async function pollTranscriptOnce(botId) {
       bot.unreadCount = res.entries.filter((e) => e.unread).length;
       bot.lastReplyPreview = res.entries.findLast((e) => e.role === "assistant")?.text.replace(/\s+/g, " ").trim().slice(0, 80) || "";
       noteUnread(bot, before);
-      if (!res.pending && !res.sending) bot.waitingSinceMs = null;
+      if (!res.pending && !res.sending && bot.waitingSinceMs) {
+        bot.waitingSinceMs = null;
+        if (!state.sends[botId]) finishWork(botId, res.entries.findLast((e) => e.role === "assistant")?.error ? "failed" : "done");
+      }
     }
     if (last && last.role === "assistant" && !res.sending && !isBusyWithText()) {
       state.status = res.pending ? "working" : "idle";
@@ -518,15 +535,18 @@ function endPeek() {
 }
 
 // The closed notch shows the previewed bot for a moment, otherwise the selected one.
+// While a bot works, the closed notch shows that bot instead (see renderActivity).
 function renderUnread() {
   const peeking = state.expanded ? null : findBot(state.peekBotId);
-  const bot = peeking || getSelectedBot();
+  const active = renderActivity();
+  const bot = peeking || active || getSelectedBot();
+  const ownColor = bot && bot !== getSelectedBot();
   const count = bot?.unreadCount || 0;
   dom.pouch.dataset.unread = String(count > 0);
   dom.pouch.dataset.peek = String(Boolean(peeking));
   dom.collapsedName.textContent = bot?.name || "MausBot Notch";
-  dom.collapsedMark.style.background = peeking ? botColor(bot) : "";
-  dom.collapsedUnread.style.background = peeking ? botColor(bot) : "";
+  dom.collapsedMark.style.background = ownColor ? botColor(bot) : "";
+  dom.collapsedUnread.style.background = ownColor ? botColor(bot) : "";
   dom.collapsedUnread.hidden = count === 0;
   dom.collapsedUnread.textContent = count > 99 ? "99+" : String(count);
   dom.collapsedPreview.hidden = count === 0;
@@ -541,6 +561,76 @@ function renderUnread() {
         return dot;
       })
   );
+}
+
+// ============================================================================
+// LIVE PROGRESS ON THE CLOSED NOTCH
+// "<Bot> working · N min" with a spinner while any bot owes a reply (the one asked most
+// recently, plus "+N" for the others), then ✅ or ⚠️ for the last one to finish. ✅ goes
+// away when the notch is opened or after DONE_SHOW_MS; ⚠️ stays until the notch is opened.
+// ============================================================================
+const DONE_SHOW_MS = 2 * 60 * 1000;
+const ACTIVITY_LABELS = { done: ["✅", "done"], failed: ["⚠️", "failed"], timeout: ["⚠️", "timed out"] };
+let activityTimer = null;
+
+function finishWork(botId, outcome) {
+  if (!findBot(botId) || state.stopping.has(botId)) return;
+  state.finished[botId] = { outcome, atMs: Date.now() };
+}
+
+function clearFinished() {
+  if (Object.keys(state.finished).length === 0) return;
+  state.finished = {};
+  renderUnread();
+}
+
+function formatMinutes(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  return minutes < 1 ? "<1 min" : `${minutes} min`;
+}
+
+// Draws the activity on the closed notch and returns the bot it is about, if any.
+function renderActivity() {
+  const now = Date.now();
+  const working = state.bots.filter((b) => waitingSince(b)).sort((a, b) => waitingSince(b) - waitingSince(a));
+  for (const b of working) delete state.finished[b.id];
+  let finished = null;
+  for (const [id, f] of Object.entries(state.finished)) {
+    const bot = findBot(id);
+    if (!bot || (f.outcome === "done" && now - f.atMs > DONE_SHOW_MS)) {
+      delete state.finished[id];
+    } else if (!finished || f.atMs > finished.atMs) {
+      finished = { bot, ...f };
+    }
+  }
+
+  const kind = state.expanded ? "none" : working.length ? "working" : finished ? finished.outcome : "none";
+  const bot = kind === "working" ? working[0] : kind === "none" ? null : finished.bot;
+  dom.pouch.dataset.activity = kind;
+  dom.collapsedActivity.hidden = kind === "none";
+  dom.collapsedActivity.style.setProperty("--activity-ink", bot ? botColor(bot) : "");
+  if (kind === "working") {
+    dom.collapsedActivityIcon.textContent = "";
+    dom.collapsedActivityText.textContent = `working · ${formatMinutes(now - waitingSince(bot))}`;
+    dom.collapsedActivityMore.hidden = working.length < 2;
+    dom.collapsedActivityMore.textContent = `+${working.length - 1}`;
+    dom.collapsedActivity.title = working.map((b) => `${b.name} working · ${formatMinutes(now - waitingSince(b))}`).join("\n");
+  } else if (bot) {
+    const [icon, text] = ACTIVITY_LABELS[kind];
+    dom.collapsedActivityIcon.textContent = icon;
+    dom.collapsedActivityText.textContent = text;
+    dom.collapsedActivityMore.hidden = true;
+    dom.collapsedActivity.title = `${bot.name}: ${text}`;
+  }
+
+  // Ticks only while something on the closed notch can change with time.
+  const ticking = kind === "working" || kind === "done";
+  if (ticking && !activityTimer) activityTimer = setInterval(renderUnread, 1000);
+  if (!ticking && activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
+  return bot;
 }
 
 // ============================================================================
@@ -584,6 +674,7 @@ async function stopWaiting() {
   const bot = getSelectedBot();
   if (!bot) return;
   dom.stopBtn.disabled = true;
+  state.stopping.add(bot.id);
   const res = await apiFetch(`/api/bot/${encodeURIComponent(bot.id)}/stop`, { method: "POST" })
     .then((r) => r.json())
     .catch((err) => ({ ok: false, error: err.message }));
@@ -591,7 +682,9 @@ async function stopWaiting() {
   if (res.ok) {
     delete state.sends[bot.id];
     setWaiting(bot.id, null);
+    delete state.finished[bot.id];
   }
+  state.stopping.delete(bot.id);
   if (state.selectedBotId !== bot.id) return;
   if (res.ok) stopReplyPoll();
   state.status = res.ok ? "idle" : "error";
@@ -1473,12 +1566,19 @@ async function refreshBootstrap() {
     if (!data.ok || !Array.isArray(data.bots)) return;
 
     const before = new Map(state.bots.map((b) => [b.id, b.unreadCount || 0]));
+    const wasWaiting = new Map(state.bots.filter((b) => waitingSince(b)).map((b) => [b.id, waitingSince(b)]));
     const signature = (bots) => JSON.stringify(bots.map((b) => [b.id, b.name, b.color, b.presets]));
     const rosterChanged = signature(state.bots) !== signature(data.bots);
 
     state.bots = data.bots;
     state.openOnReply = data.openOnReply;
     for (const bot of state.bots) if (before.has(bot.id)) noteUnread(bot, before.get(bot.id));
+    // A wait that ended without an event (the reply was picked up by a transcript poll).
+    for (const bot of state.bots) {
+      if (!wasWaiting.has(bot.id) || waitingSince(bot)) continue;
+      const replied = (bot.lastReplyAtMs || 0) >= wasWaiting.get(bot.id);
+      finishWork(bot.id, !replied ? "timeout" : bot.lastReplyFailed ? "failed" : "done");
+    }
     if (!findBot(state.selectedBotId)) {
       state.selectedBotId = data.selectedBotId;
       state.status = "idle";

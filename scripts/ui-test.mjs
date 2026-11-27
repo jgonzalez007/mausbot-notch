@@ -37,6 +37,7 @@ const botApi = await listen((req, body, json) => {
   }
   if (req.method === "GET" || body.message === "work") return json(202, { status: "working", thread: "t1" });
   if (body.message === "slow") return; // never answers
+  if (body.message === "fail") return json(500, { error: "boom" });
   json(200, { thread: "t1", reply: body.message === "long" ? "line\n".repeat(60) : body.message.startsWith("html") ? body.message : "Hi there." });
 });
 const modelApi = await listen((req, body, json) => req.url.endsWith("/models") ? json(200, { data: [{ id: "m" }, { id: "m2" }, { id: "nomic-embed" }] }) : json(200, { choices: [{ message: { content: "Model answer." }, finish_reason: "stop" }] }));
