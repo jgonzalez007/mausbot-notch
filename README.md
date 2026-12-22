@@ -297,8 +297,27 @@ Every one of these events also passes through an **interruption engine**
 events are ranked passive → normal → important → urgent, identical events
 debounce for 8 seconds, a more urgent event preempts the preview on the closed
 notch, previews expire (urgent ones wait until you acknowledge them), and the
-notch returns to whatever it was showing before. The notch receives them as
-`interruption` events; acknowledging posts `/api/interruption/ack`.
+notch returns to whatever it was showing before. A preempted preview goes
+back in line instead of being dropped. The notch receives them as
+`interruption` events; acknowledging posts `/api/interruption/ack`, and
+opening a bot acknowledges everything for it.
+
+**Missed list:** a preview that waited past its time, or arrived while quiet,
+is kept (newest first, up to 30). The closed notch shows `🔕 N`; tap it for
+the list, tap an entry to open that bot. `GET /api/missed`,
+`POST /api/missed/clear`.
+
+**Per-bot alerts** (Settings → Bots → Alerts): *Default*, *Quiet* (only when
+it waits on you), *Important* (replies stay 20 s) or *Urgent* (replies stay
+until opened). Saved as `"alerts"` on the bot in `config.json`. A bot waiting
+on your approval or input is always urgent.
+
+**Focus and screen sharing:** while Focus is on, a display is mirrored or a
+screen-share helper runs (Zoom, macOS Screen Sharing), non-urgent previews go
+straight to the Missed list and the closed notch shows `🌙`. Reading Focus
+needs Full Disk Access for MausBot Notch; without it, a Shortcuts Focus
+automation can POST `{"source":"shortcut","on":true}` to `/api/quiet` with the
+notify token. Turn it off in Settings → General.
 
 `/api/notify` accepts statuses `working`, `needs_approval`, `needs_input`,
 `needs_permission`, `completed` and `error`, plus an optional `note`
@@ -308,7 +327,9 @@ same-host instances, the way Glance drives its Claude screen from hooks.
 **Wake/relaunch re-sync:** the poller notices when the Mac slept (its timer
 lands far past due), re-checks pending threads at once, and asleep time does
 not eat the 30-minute pending window; a bridge relaunch re-checks them on
-start. `POST /api/resync` does the same on demand.
+start. The app also posts `/api/resync` when the Mac wakes. A Bot API
+`Retry-After` is still honoured across wakes. `POST /api/resync` does the same
+on demand.
 
 Note: a *hosted* OpenMausBot Cloud cannot reach your loopback bridge; layer 2
 only works for same-host/self-hosted setups. Fully proactive pings (the bot

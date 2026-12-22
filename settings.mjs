@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { BOT_ALERT_LEVELS } from "./interruptions.mjs";
 
 export const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
 export const COLORS = ["cyan", "orange", "pink", "green", "chrome", "blue", "purple", "red", "yellow"];
@@ -95,7 +96,8 @@ function publicSettings(config) {
       name: String(b.name || b.id || ""),
       baseUrl: String(b.baseUrl ?? ""),
       color: COLORS.includes(b.color) ? b.color : "blue",
-      hasKey: Boolean(b.key)
+      hasKey: Boolean(b.key),
+      alerts: BOT_ALERT_LEVELS.includes(b.alerts) ? b.alerts : "default"
     })),
     model: {
       kind: replyKind(reply),
@@ -106,9 +108,11 @@ function publicSettings(config) {
     preferences: {
       hotkey: HOTKEY.test(config.hotkey) ? config.hotkey : DEFAULT_HOTKEY,
       doubleCommand: config.doubleCommand !== false,
-      openOnReply: config.openOnReply === true
+      openOnReply: config.openOnReply === true,
+      respectFocus: config.respectFocus !== false
     },
-    colors: COLORS
+    colors: COLORS,
+    alertLevels: BOT_ALERT_LEVELS
   };
 }
 
@@ -194,6 +198,10 @@ export function createSettings({ configFile, recentCalls, chat, onBotMoved, onCh
     bot.name = text(body.name, "The name", 40);
     if (!COLORS.includes(body.color)) throw new SettingsError("Pick one of the colors.");
     bot.color = body.color;
+    const alerts = body.alerts ?? "default";
+    if (!BOT_ALERT_LEVELS.includes(alerts)) throw new SettingsError("Pick one of the alert levels.");
+    if (alerts === "default") delete bot.alerts;
+    else bot.alerts = alerts;
     if (saved) config.bots = config.bots.map((b) => (b === saved ? bot : b));
     else if (config.bots.length >= MAX_BOTS) throw new SettingsError(`At most ${MAX_BOTS} bots fit here.`);
     else config.bots = [...config.bots, bot];
@@ -308,7 +316,7 @@ export function createSettings({ configFile, recentCalls, chat, onBotMoved, onCh
 
   function savePreferences(body) {
     const config = load();
-    for (const name of ["doubleCommand", "openOnReply"]) {
+    for (const name of ["doubleCommand", "openOnReply", "respectFocus"]) {
       if (body[name] === undefined) continue;
       if (typeof body[name] !== "boolean") throw new SettingsError(`${name} must be on or off.`);
       config[name] = body[name];

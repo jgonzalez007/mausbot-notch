@@ -67,6 +67,36 @@ await until(() => $("#collapsed-board-count").textContent === "2" && visible(bad
 check(!visible($("#board-view")), "the board list is gone once closed");
 ok("board badge, list, confirm-then-approve, the board's error and refresh");
 
+// --- Missed previews: Focus holds a quiet preview; 🌙 + count on the closed notch, tap for the list ---
+const quiet = (on) => fetch("/api/quiet", {
+  method: "POST",
+  headers: { Authorization: `Bearer ${window.__MAUSBOT_NOTCH_AUTH_TOKEN}`, "Content-Type": "application/json" },
+  body: JSON.stringify({ source: "focus", on })
+});
+const missedChip = () => $("#collapsed-missed");
+await quiet(true);
+await until(() => visible(missedChip()) && $("#collapsed-missed-icon").textContent === "🌙", "Focus shows the moon on the closed notch");
+await notify("b", { status: "completed", note: "Report <b>ready</b>" });
+await until(() => $("#collapsed-missed-count").textContent === "1", "the held preview is counted");
+check(visible(badge()), "the board badge still fits beside it");
+await shot("0-missed-chip");
+await press("#collapsed-missed");
+await until(() => $("#notch-pouch").dataset.view === "missed" && $("#notch-pouch").dataset.expanded === "true", "tapping the chip opens the missed list");
+const missedRows = () => [...document.querySelectorAll("#missed-list .missed-item")];
+await until(() => missedRows().length === 1, "the held preview is listed");
+check(missedRows()[0].textContent.includes("Ben · Done") && missedRows()[0].textContent.includes("Report <b>ready</b>"), `it names the bot and shows the note as text (${missedRows()[0].textContent})`);
+check($("#missed-summary").textContent.includes("Focus"), "the list says Focus is holding previews");
+await shot("0-missed-list");
+await press("#missed-clear");
+await until(() => missedRows().length === 0 && $("#missed-list").textContent.includes("Nothing missed"), "Clear empties the list");
+await quiet(false);
+await until(() => !$("#missed-summary").textContent, "Focus off clears the note");
+await press("#missed-close");
+check($("#notch-pouch").dataset.view === "default", "✕ closes the missed list");
+await collapse();
+await until(() => !visible(missedChip()), "nothing missed and no Focus: the chip hides");
+ok("missed previews: Focus moon, count, list, clear and close");
+
 await press("#collapsed-bar");
 for (const sel of ["[data-task=summarize]", "[data-task=proofread]", "#rewrite-chip", "#calendar-chip", "#transcript-chip"]) check(visible($(sel)), `${sel} shows when the notch opens`);
 await shot("1-open");

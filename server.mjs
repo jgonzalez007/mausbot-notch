@@ -5,7 +5,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_OLLAMA_URL, SettingsError, configPresets, createSettings, presetsForBot } from "./settings.mjs";
-import { createInterruptionEngine, priorityForEvent } from "./interruptions.mjs";
+import { createInterruptionEngine, priorityForEvent, BOT_ALERT_LEVELS } from "./interruptions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -158,6 +158,17 @@ const interruptions = createInterruptionEngine({
 const interruptionTick = setInterval(() => interruptions.tick(), 2000);
 interruptionTick.unref();
 
+// QUIET (Focus / screen sharing): while any source says quiet, non-urgent
+// previews go to the missed list instead of the notch. Sources: the native app
+// ("focus", "sharing") and a Shortcuts automation ("shortcut") holding the
+// notify token. Turned off entirely by the respectFocus preference.
+const QUIET_SOURCES = new Set(["focus", "sharing", "shortcut"]);
+const quietSources = new Map(); // source -> true
+function applyQuiet() {
+  const wanted = readConfig().respectFocus !== false && [...quietSources.values()].some(Boolean);
+  interruptions.setQuiet(wanted);
+}
+
 // Statuses a same-host hook or an OpenMausBot instance can push to /api/notify:
 // Glance drives its Claude screen from Claude Code hooks (working / needs input
 // / needs permission / completed); the same set drives the notch here.
@@ -170,7 +181,7 @@ function announce(event) {
   interruptions.submit({
     botId: event.botId,
     kind: status || event.type,
-    priority: priorityForEvent(event),
+    priority: priorityForEvent(event, botAlertLevel(event.botId)),
     payload: {
       ...(event.preview ? { preview: event.preview } : {}),
       ...(status ? { status } : {}),
@@ -178,6 +189,11 @@ function announce(event) {
     },
     payloadKey: String(event.preview || status || event.type).slice(0, 80)
   });
+}
+
+function botAlertLevel(botId) {
+  const level = findBotConfig(botId)?.alerts;
+  return BOT_ALERT_LEVELS.includes(level) ? level : "default";
 }
 
 function handleNotifyPayload(body, res, cors) {
@@ -270,7 +286,15 @@ async function pollPendingBotOnce(bot, minGapMs) {
   return "reply";
 }
 
-async function pollPendingThreads() {
+let pollPass = null;
+function pollPendingThreads() {
+  pollPass ??= pollPendingThreadsOnce().finally(() => {
+    pollPass = null;
+  });
+  return pollPass;
+}
+
+async function pollPendingThreadsOnce() {
   for (const bot of readConfig().bots) {
     const state = readState();
     const entry = state.bots[bot.id];
@@ -300,10 +324,13 @@ const WAKE_DRIFT_GRACE_MS = 5 * 60 * 1000;
 async function resyncPendingThreads(reason, sleptMs = 0) {
   const state = readState();
   let changed = false;
-  for (const entry of Object.values(state.bots)) {
+  for (const [botId, entry] of Object.entries(state.bots)) {
     if (!entry.pending) continue;
+    // A poll already in flight answers sooner than a new one, and moving pendingSinceMs under it
+    // would make it throw its reply away (it checks the wait it polled for is still the same).
+    if (pollsInFlight.has(botId)) continue;
     entry.lastPollAtMs = null; // check now, not at the next cadence tick
-    entry.backoffUntilMs = null;
+    // backoffUntilMs stays: a 429 / Retry-After from the Bot API is honoured across wakes and relaunches.
     if (sleptMs > 0 && entry.pendingSinceMs) entry.pendingSinceMs += sleptMs;
     changed = true;
   }
@@ -327,7 +354,7 @@ function scheduleBackgroundPoll() {
     const driftMs = Date.now() - pollDueMs;
     try {
       if (driftMs > WAKE_DRIFT_GRACE_MS) {
-        await resyncPendingThreads("wake", driftMs - intervalMs);
+        await resyncPendingThreads("wake", driftMs);
       } else {
         await pollPendingThreads();
       }
@@ -672,7 +699,11 @@ function getBootstrapData() {
   const selectedBotId = bots.some((b) => b.id === state.selectedBotId)
     ? state.selectedBotId
     : bots[0]?.id || null;
-  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true, interruption: interruptions.current() };
+  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true,
+    interruption: interruptions.current(),
+    missedCount: interruptions.missed().length,
+    quiet: interruptions.isQuiet()
+  };
 }
 
 // ============================================================================
@@ -1044,7 +1075,10 @@ const settings = createSettings({
     Object.assign(entry, { thread: null, pending: false, pendingSinceMs: null, backoffUntilMs: null });
     writeState(state);
   },
-  onChange: () => broadcastEvent({ type: "settings" })
+  onChange: () => {
+    applyQuiet(); // respectFocus may have changed
+    broadcastEvent({ type: "settings" });
+  }
 });
 
 const server = http.createServer(async (req, res) => {
@@ -1065,7 +1099,8 @@ const server = http.createServer(async (req, res) => {
   const isApiRoute = pathname === "/api" || pathname.startsWith("/api/");
 
   if (isApiRoute) {
-    const isNotifyRoute = pathname === "/api/notify";
+    // /api/quiet also takes the notify token, so a Shortcuts Focus automation can call it.
+    const isNotifyRoute = pathname === "/api/notify" || pathname === "/api/quiet";
     const isEventsRoute = pathname === "/api/events";
     // Query-param tokens are only consulted on the two routes that need them
     // (EventSource cannot send Authorization headers).
@@ -1106,6 +1141,9 @@ const server = http.createServer(async (req, res) => {
       const state = readState();
       state.selectedBotId = body.botId;
       writeState(state);
+      // Opening a bot is looking at it: its alert and its missed entries are read.
+      interruptions.ack(String(body.botId));
+      interruptions.clearMissedForBot(String(body.botId));
       return sendJson(res, 200, { ok: true, selectedBotId: body.botId }, cors);
     }
 
@@ -1203,6 +1241,8 @@ const server = http.createServer(async (req, res) => {
       freshEntry.pending = true;
       freshEntry.pendingSinceMs = send.startedMs;
       writeState(freshState);
+      // A bot that stops to ask for approval is the most common urgent case: rank it like a hook would.
+      if (result.status === "needs_approval") announce({ type: "status", botId, status: "needs_approval" });
       return sendJson(res, 200, { ok: true, status: result.status }, cors);
     }
 
@@ -1291,6 +1331,31 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const acked = typeof body.botId === "string" && body.botId ? interruptions.ack(body.botId) : interruptions.ack();
       return sendJson(res, 200, { ok: true, acked, current: interruptions.current() }, cors);
+    }
+
+    // Previews that were bumped, expired unseen or held back by Focus.
+    if (req.method === "GET" && pathname === "/api/missed") {
+      const names = new Map(readConfig().bots.map((b) => [b.id, b.name || b.id]));
+      const items = interruptions.missed().map((m) => ({ ...m, botName: names.get(m.botId) || m.botId }));
+      return sendJson(res, 200, { ok: true, quiet: interruptions.isQuiet(), items }, cors);
+    }
+
+    if (req.method === "POST" && pathname === "/api/missed/clear") {
+      const body = await readJsonBody(req);
+      const id = Number.isInteger(body?.id) ? body.id : null;
+      const cleared = interruptions.clearMissed(id);
+      return sendJson(res, 200, { ok: true, cleared, missedCount: interruptions.missed().length }, cors);
+    }
+
+    // Focus / screen sharing state from the app or a Shortcuts automation.
+    if (req.method === "POST" && pathname === "/api/quiet") {
+      const body = await readJsonBody(req);
+      const source = typeof body?.source === "string" ? body.source : "shortcut";
+      if (!QUIET_SOURCES.has(source)) return sendJson(res, 400, { ok: false, error: "source must be focus, sharing or shortcut" }, cors);
+      if (typeof body?.on !== "boolean") return sendJson(res, 400, { ok: false, error: "on must be true or false" }, cors);
+      quietSources.set(source, body.on);
+      applyQuiet();
+      return sendJson(res, 200, { ok: true, quiet: interruptions.isQuiet() }, cors);
     }
 
     // Wake/relaunch re-sync on demand: re-check pending threads right away.

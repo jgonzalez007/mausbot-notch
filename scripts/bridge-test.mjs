@@ -404,9 +404,46 @@ try {
   for (const hotkey of ["Command+C", "N", "Option+Nope", "", 7, null, "Option+Space\n"]) await refuses("preferences", { hotkey });
   await refuses("preferences", { openOnReply: "yes" });
   const prefs = (await change("preferences", { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true })).preferences;
-  assert.deepEqual(prefs, { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true });
+  assert.deepEqual(prefs, { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true, respectFocus: true });
   assert.equal((await api("/api/bootstrap").then((r) => r.json())).openOnReply, true);
+  await refuses("preferences", { respectFocus: "yes" });
   ok("preferences are checked and saved");
+
+  // --- Focus / screen sharing holds quiet previews in the Missed list ---
+  assert.equal((await post("/api/quiet", { source: "nope", on: true })).ok, false);
+  assert.equal((await post("/api/quiet", { source: "focus", on: "yes" })).ok, false);
+  const noToken = await fetch(`${BASE}/api/quiet`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: "focus", on: true }) });
+  assert.equal(noToken.status, 401);
+  assert.equal((await post("/api/quiet", { source: "focus", on: true })).quiet, true);
+  await post("/api/notify", { botId: "b", text: "held while in Focus" });
+  let missed = await api("/api/missed").then((r) => r.json());
+  assert.equal(missed.quiet, true);
+  assert.equal(missed.items[0].reason, "quiet");
+  assert.equal(typeof missed.items[0].botName, "string");
+  assert.equal(missed.items[0].payload.preview, "held while in Focus");
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).missedCount, missed.items.length);
+  await post("/api/notify", { botId: "b", status: "needs_input" });
+  missed = await api("/api/missed").then((r) => r.json());
+  assert.ok(missed.items.every((m) => m.kind !== "needs_input"), "a bot waiting on you is never held back");
+  await change("preferences", { respectFocus: false });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, false, "turning the preference off ends quiet at once");
+  await change("preferences", { respectFocus: true });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, true);
+  await post("/api/quiet", { source: "focus", on: false });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, false);
+  await post("/api/select-bot", { botId: "b" });
+  assert.equal((await api("/api/missed").then((r) => r.json())).items.length, 0, "opening the bot reads its missed entries");
+  assert.equal((await post("/api/missed/clear", {})).missedCount, 0);
+  const sb = (await api("/api/settings").then((r) => r.json())).bots.find((x) => x.id === "b");
+  await refuses("bot/save", { ...sb, key: "", alerts: "loud" }, /alert levels/);
+  const loud = (await change("bot/save", { ...sb, key: "", alerts: "urgent" })).bots.find((x) => x.id === "b");
+  assert.equal(loud.alerts, "urgent");
+  assert.equal(JSON.parse(fs.readFileSync(CONFIG, "utf8")).bots.find((x) => x.id === "b").alerts, "urgent");
+  const plain = (await change("bot/save", { ...sb, key: "", alerts: "default" })).bots.find((x) => x.id === "b");
+  assert.equal(plain.alerts, "default");
+  assert.equal("alerts" in JSON.parse(fs.readFileSync(CONFIG, "utf8")).bots.find((x) => x.id === "b"), false);
+  ok("a bot's alert level is checked and saved; default leaves config.json clean");
+  ok("Focus holds quiet previews in Missed, urgent ones still show, opening the bot reads them");
 
   for (const broken of ["{ not json", "[]", "null", '{"bots":{}}', '{"bots":[null]}']) {
     fs.writeFileSync(CONFIG, broken);

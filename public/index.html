@@ -29,6 +29,11 @@
               <span id="collapsed-board-count" class="collapsed-board-count"></span>
               <span class="collapsed-board-label">Needs you</span>
             </span>
+            <!-- Missed previews (bumped, expired unseen, or held during Focus): "🔕 N"; 🌙 while quiet -->
+            <span id="collapsed-missed" class="collapsed-missed" title="Missed previews" hidden>
+              <span id="collapsed-missed-icon" class="collapsed-missed-icon" aria-hidden="true">🔕</span>
+              <span id="collapsed-missed-count" class="collapsed-missed-count"></span>
+            </span>
             <!-- While bots work: spinner + "working · N min" (+N more); then ✅ or ⚠️ when they finish -->
             <span id="collapsed-activity" class="collapsed-activity" hidden>
               <span class="collapsed-spinner" aria-hidden="true"></span>
@@ -133,6 +138,18 @@
               <button id="board-close" class="result-btn result-close" type="button" title="Close (Esc)">✕</button>
             </div>
             <div id="board-list" class="transcript-list"></div>
+          </div>
+
+          <!-- Missed previews: newest first; tap one to open that bot -->
+          <div id="missed-view" class="transcript-view" hidden>
+            <div class="result-header">
+              <span class="result-title">Missed</span>
+              <span id="missed-summary" class="board-summary"></span>
+              <span class="result-spacer"></span>
+              <button id="missed-clear" class="result-btn" type="button" title="Clear the list">Clear</button>
+              <button id="missed-close" class="result-btn result-close" type="button" title="Close (Esc)">✕</button>
+            </div>
+            <div id="missed-list" class="transcript-list"></div>
           </div>
 
           <!-- Bottom row: < (prev bot) | tap-to-type | > (next bot) -->

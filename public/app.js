@@ -32,7 +32,9 @@ const state = {
   selectedBotId: null,
   status: "idle",
   statusCaption: "",
-  view: "default", // "default" | "transcript" | "calendar" | "board"
+  view: "default", // "default" | "transcript" | "calendar" | "board" | "missed"
+  // Previews the user didn't see (interruption engine's missed list); quiet = Focus / screen sharing holds them.
+  missed: { count: 0, quiet: false, items: [], status: "idle" },
   transcript: { botId: null, entries: [] },
   // date is a local "YYYY-MM-DD"; openId is the event whose details are showing; linkError is about that event's link
   calendar: { date: "", status: "loading", events: [], error: "", openId: null, linkError: "" },
@@ -107,7 +109,15 @@ const dom = {
   boardSummary: document.getElementById("board-summary"),
   boardRefresh: document.getElementById("board-refresh"),
   boardClose: document.getElementById("board-close"),
-  boardList: document.getElementById("board-list")
+  boardList: document.getElementById("board-list"),
+  collapsedMissed: document.getElementById("collapsed-missed"),
+  collapsedMissedIcon: document.getElementById("collapsed-missed-icon"),
+  collapsedMissedCount: document.getElementById("collapsed-missed-count"),
+  missedView: document.getElementById("missed-view"),
+  missedSummary: document.getElementById("missed-summary"),
+  missedClear: document.getElementById("missed-clear"),
+  missedClose: document.getElementById("missed-close"),
+  missedList: document.getElementById("missed-list")
 };
 
 function findBot(botId) {
@@ -229,6 +239,7 @@ function renderPouch() {
   renderTranscript();
   renderCalendar();
   renderBoard();
+  renderMissed();
   renderStopArea();
   if (!bot) {
     dom.botNameLabel.textContent = "No bots yet. Add one in Settings.";
@@ -366,8 +377,15 @@ function handleServerEvent(evt) {
     // The unread count goes up, which previews the reply on a closed notch (noteUnread).
     refreshBootstrap();
   } else if (evt.type === "status" && isCurrent) {
-    state.status = evt.status;
-    state.statusCaption = STATUS_CAPTIONS[evt.status] || "Working…";
+    if (statusEnded) {
+      // "completed" / "error" end the wait: the pouch goes back to idle and shows the outcome.
+      state.status = "idle";
+      state.statusCaption = evt.status === "error" ? STATUS_CAPTIONS.error : "";
+      pollTranscriptOnce(evt.botId);
+    } else {
+      state.status = evt.status;
+      state.statusCaption = STATUS_CAPTIONS[evt.status] || "Working…";
+    }
     renderPouch();
   } else if (evt.type === "timeout" && isCurrent) {
     if (state.status !== "idle") {
@@ -378,6 +396,8 @@ function handleServerEvent(evt) {
   } else if (evt.type === "hello" || evt.type === "settings" || evt.type === "resync") {
     refreshBootstrap();
   } else if (evt.type === "interruption") {
+    if (evt.action === "missed") return setMissed({ count: evt.count });
+    if (evt.action === "quiet") return setMissed({ quiet: evt.quiet });
     renderInterruption(evt);
   }
 }
@@ -388,11 +408,17 @@ function handleServerEvent(evt) {
 // previews. Acking frees the engine so the next event can show.
 function renderInterruption(evt) {
   const item = evt.item;
-  if (!item || item.priority !== "urgent" || item.botId !== state.selectedBotId) return;
-  if (state.result || state.drafting || state.copyText) return;
-  state.status = item.kind;
-  state.statusCaption = STATUS_CAPTIONS[item.kind] || "Needs your attention";
-  renderPouch();
+  if (!item || evt.action !== "show") return;
+  // Only urgent ones (a bot waiting on you) change the pouch. Every urgent one is acked once it is
+  // reflected here: for another bot, its waiting state already shows on the closed notch, and an
+  // unacked urgent item would otherwise hold the engine (it never expires on its own).
+  if (item.priority !== "urgent") return;
+  const own = item.botId === state.selectedBotId;
+  if (own && !(state.result || state.drafting || state.copyText)) {
+    state.status = item.kind;
+    state.statusCaption = STATUS_CAPTIONS[item.kind] || "Needs your attention";
+    renderPouch();
+  }
   apiFetch("/api/interruption/ack", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -582,6 +608,7 @@ function renderUnread() {
   const peeking = state.expanded ? null : findBot(state.peekBotId);
   const active = renderActivity();
   renderBoardBadge();
+  renderMissedBadge();
   const bot = peeking || active || getSelectedBot();
   const ownColor = bot && bot !== getSelectedBot();
   const count = bot?.unreadCount || 0;
@@ -1177,9 +1204,126 @@ dom.collapsedBoard.addEventListener("click", (e) => {
 dom.boardRefresh.addEventListener("click", () => refreshBoard());
 dom.boardClose.addEventListener("click", closeView);
 
+// ============================================================================
+// MISSED PREVIEWS: what the interruption engine couldn't show — bumped by a
+// more urgent one and expired while waiting, or held back during Focus /
+// screen sharing. Opening a bot (here or anywhere) reads its entries.
+// ============================================================================
+const MISSED_KIND_LABELS = {
+  reply: "Replied",
+  timeout: "Stopped waiting",
+  needs_approval: "Waited on your approval",
+  needs_input: "Waited on your input",
+  needs_permission: "Waited on your permission",
+  completed: "Done",
+  error: "Hit an error"
+};
+
+function setMissed({ count, quiet }) {
+  const missed = state.missed;
+  const before = missed.count;
+  if (typeof count === "number") missed.count = count;
+  if (typeof quiet === "boolean") missed.quiet = quiet;
+  renderMissedBadge();
+  if (shownView() !== "missed") return;
+  if (missed.count !== before) loadMissed();
+  else renderMissed();
+}
+
+function renderMissedBadge() {
+  const { count, quiet } = state.missed;
+  const show = !state.expanded && (count > 0 || quiet);
+  dom.pouch.dataset.missed = String(show);
+  dom.collapsedMissed.hidden = !show;
+  dom.collapsedMissedIcon.textContent = quiet ? "🌙" : "🔕";
+  dom.collapsedMissedCount.textContent = count > 0 ? (count > 99 ? "99+" : String(count)) : "";
+  dom.collapsedMissed.title = [
+    quiet ? "Focus or screen sharing: quiet previews wait here" : "",
+    count > 0 ? `${count} missed preview${count === 1 ? "" : "s"}` : ""
+  ].filter(Boolean).join(" · ");
+}
+
+function loadMissed() {
+  state.missed.status = state.missed.items.length ? state.missed.status : "loading";
+  return apiFetch("/api/missed")
+    .then((r) => r.json())
+    .catch(() => ({ ok: false }))
+    .then((data) => {
+      if (data.ok && Array.isArray(data.items)) {
+        Object.assign(state.missed, { status: "ok", items: data.items, count: data.items.length, quiet: Boolean(data.quiet) });
+      } else {
+        state.missed.status = "error";
+      }
+      renderMissedBadge();
+      renderMissed();
+    });
+}
+
+function openMissed() {
+  state.view = "missed";
+  dom.missedList.dataset.shown = "";
+  if (!state.expanded) setExpanded(true);
+  renderPouch();
+  loadMissed();
+}
+
+function missedRow(item) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "missed-item";
+  row.dataset.priority = item.priority;
+  const title = document.createElement("span");
+  title.className = "missed-item-title";
+  title.textContent = `${item.botName} · ${MISSED_KIND_LABELS[item.kind] || item.kind}`;
+  const time = document.createElement("span");
+  time.className = "missed-item-time";
+  time.textContent = new Date(item.atMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  row.append(title, time);
+  const detail = item.payload?.preview || item.payload?.note || (item.reason === "quiet" ? "Held during Focus" : "");
+  if (detail) {
+    const span = document.createElement("span");
+    span.className = "missed-item-detail";
+    span.textContent = detail;
+    row.append(span);
+  }
+  // Opening the bot reads every missed entry for it (the bridge clears them on select).
+  row.addEventListener("click", () => {
+    closeView();
+    selectBot(item.botId).then(() => loadMissed());
+  });
+  return row;
+}
+
+function renderMissed() {
+  const show = shownView() === "missed";
+  dom.missedView.hidden = !show;
+  if (!show) return;
+  const { status, items, quiet } = state.missed;
+  dom.missedSummary.textContent = quiet ? "Focus on: quiet previews wait here" : "";
+  dom.missedClear.disabled = items.length === 0;
+  const key = JSON.stringify([status, items.map((i) => i.id), quiet]);
+  if (dom.missedList.dataset.shown === key) return;
+  dom.missedList.dataset.shown = key;
+  if (status === "ok" && items.length) return dom.missedList.replaceChildren(...items.map(missedRow));
+  const message = document.createElement("div");
+  message.className = "transcript-empty";
+  message.textContent = status === "loading" ? "Reading…" : status === "error" ? "Couldn't read the missed list." : "Nothing missed.";
+  dom.missedList.replaceChildren(message);
+}
+
+dom.collapsedMissed.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openMissed();
+});
+dom.missedClear.addEventListener("click", async () => {
+  await apiFetch("/api/missed/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+  loadMissed();
+});
+dom.missedClose.addEventListener("click", closeView);
+
 // ← and →: another day in the calendar (← goes back from an event), another bot everywhere else.
 function arrow(delta) {
-  if (shownView() === "board") return;
+  if (shownView() === "board" || shownView() === "missed") return;
   if (shownView() === "calendar" && shownEvent()) {
     if (delta < 0) openEvent(null);
   } else if (shownView() === "calendar") stepCalendar(delta);
@@ -1291,7 +1435,7 @@ window.addEventListener("keydown", (e) => {
   } else if (e.key === "ArrowRight") {
     e.preventDefault();
     arrow(1);
-  } else if (!["calendar", "board"].includes(shownView()) && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  } else if (!["calendar", "board", "missed"].includes(shownView()) && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     setTypingMode(true, e.key);
   }
@@ -1760,6 +1904,7 @@ async function refreshBootstrap() {
 
     state.bots = data.bots;
     state.openOnReply = data.openOnReply;
+    if (typeof data.missedCount === "number") setMissed({ count: data.missedCount, quiet: Boolean(data.quiet) });
     for (const bot of state.bots) if (before.has(bot.id)) noteUnread(bot, before.get(bot.id));
     // A wait that ended without an event (the reply was picked up by a transcript poll).
     for (const bot of state.bots) {
