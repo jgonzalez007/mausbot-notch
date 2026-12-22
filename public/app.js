@@ -32,11 +32,18 @@ const state = {
   selectedBotId: null,
   status: "idle",
   statusCaption: "",
-  view: "default", // "default" | "transcript" | "calendar"
+  view: "default", // "default" | "transcript" | "calendar" | "board" | "missed"
+  // Previews the user didn't see (interruption engine's missed list); quiet = Focus / screen sharing holds them.
+  missed: { count: 0, quiet: false, items: [], status: "idle" },
   transcript: { botId: null, entries: [] },
   // date is a local "YYYY-MM-DD"; openId is the event whose details are showing; linkError is about that event's link
   calendar: { date: "", status: "loading", events: [], error: "", openId: null, linkError: "" },
-  sends: {} // bot id -> when the message being sent was sent (ms); also identifies that send
+  sends: {}, // bot id -> when the message being sent was sent (ms); also identifies that send
+  finished: {}, // bot id -> { outcome: "done" | "failed" | "timeout", atMs }: shown as ✅ / ⚠️ on the closed notch
+  stopping: new Set(), // bot ids whose wait the user is ending: that is not a finish
+  // Projects board: status "loading" | "ok" | "error". confirmId is the card whose Approve was tapped once,
+  // busyId the one being approved; errors holds the board's answer for a card whose approve failed.
+  board: { status: "loading", needsYou: 0, cards: [], error: "", confirmId: null, busyId: null, errors: {} }
 };
 
 const dom = {
@@ -91,7 +98,26 @@ const dom = {
   resultReplace: document.getElementById("result-replace"),
   refineChips: document.getElementById("refine-chips"),
   resultFooter: document.getElementById("result-footer"),
-  collapsedClock: document.getElementById("collapsed-clock")
+  collapsedClock: document.getElementById("collapsed-clock"),
+  collapsedActivity: document.getElementById("collapsed-activity"),
+  collapsedActivityIcon: document.getElementById("collapsed-activity-icon"),
+  collapsedActivityText: document.getElementById("collapsed-activity-text"),
+  collapsedActivityMore: document.getElementById("collapsed-activity-more"),
+  collapsedBoard: document.getElementById("collapsed-board"),
+  collapsedBoardCount: document.getElementById("collapsed-board-count"),
+  boardView: document.getElementById("board-view"),
+  boardSummary: document.getElementById("board-summary"),
+  boardRefresh: document.getElementById("board-refresh"),
+  boardClose: document.getElementById("board-close"),
+  boardList: document.getElementById("board-list"),
+  collapsedMissed: document.getElementById("collapsed-missed"),
+  collapsedMissedIcon: document.getElementById("collapsed-missed-icon"),
+  collapsedMissedCount: document.getElementById("collapsed-missed-count"),
+  missedView: document.getElementById("missed-view"),
+  missedSummary: document.getElementById("missed-summary"),
+  missedClear: document.getElementById("missed-clear"),
+  missedClose: document.getElementById("missed-close"),
+  missedList: document.getElementById("missed-list")
 };
 
 function findBot(botId) {
@@ -154,6 +180,7 @@ function setExpanded(expanded, { passive = false } = {}) {
   state.passive = next && passive;
   dom.pouch.dataset.expanded = String(next);
   if (next) {
+    if (!passive) clearFinished();
     endPeek();
     refreshBootstrap();
     showDeferredReply();
@@ -163,6 +190,7 @@ function setExpanded(expanded, { passive = false } = {}) {
     closeResult();
     showRewriteMenu(false);
     closeView();
+    renderUnread();
   }
   reportHitRectToNative();
   let steps = 0;
@@ -176,6 +204,7 @@ function setExpanded(expanded, { passive = false } = {}) {
 function takeKeyboard() {
   if (!state.passive) return;
   state.passive = false;
+  clearFinished();
   reportHitRectToNative();
   showUnread();
 }
@@ -209,6 +238,8 @@ function renderPouch() {
   renderResult();
   renderTranscript();
   renderCalendar();
+  renderBoard();
+  renderMissed();
   renderStopArea();
   if (!bot) {
     dom.botNameLabel.textContent = "No bots yet. Add one in Settings.";
@@ -305,12 +336,27 @@ function connectEvents() {
   }
 }
 
+const STATUS_CAPTIONS = {
+  working: "Working…",
+  needs_approval: "Waiting on your approval…",
+  needs_input: "Waiting on your input…",
+  needs_permission: "Waiting on your permission…",
+  completed: "Done",
+  error: "The bot hit an error"
+};
+
 function handleServerEvent(evt) {
   if (!evt || typeof evt !== "object" || !evt.type) return;
 
   const isCurrent = evt.botId ? evt.botId === state.selectedBotId : true;
-  if (evt.type === "status") setWaiting(evt.botId, findBot(evt.botId)?.waitingSinceMs || Date.now());
-  if (evt.type === "reply" || evt.type === "timeout") setWaiting(evt.botId, null);
+  const wasWaiting = Boolean(waitingSince(findBot(evt.botId)));
+  const statusEnded = evt.type === "status" && (evt.status === "completed" || evt.status === "error");
+  if (evt.type === "status" && !statusEnded) setWaiting(evt.botId, findBot(evt.botId)?.waitingSinceMs || Date.now());
+  if (evt.type === "reply" || evt.type === "timeout" || statusEnded) setWaiting(evt.botId, null);
+  if (evt.type === "reply" && wasWaiting) finishWork(evt.botId, evt.failed ? "failed" : "done");
+  if (evt.type === "timeout" && wasWaiting) finishWork(evt.botId, "timeout");
+  if (statusEnded && wasWaiting) finishWork(evt.botId, evt.status === "error" ? "failed" : "done");
+  if (evt.type === "status" || evt.type === "reply" || evt.type === "timeout") renderUnread();
 
   // Don't let bot events overwrite an open result card or a draft being written.
   // A reply that lands meanwhile is shown when the card closes or the notch next opens.
@@ -331,8 +377,15 @@ function handleServerEvent(evt) {
     // The unread count goes up, which previews the reply on a closed notch (noteUnread).
     refreshBootstrap();
   } else if (evt.type === "status" && isCurrent) {
-    state.status = evt.status;
-    state.statusCaption = evt.status === "needs_approval" ? "Waiting on your approval…" : "Working…";
+    if (statusEnded) {
+      // "completed" / "error" end the wait: the pouch goes back to idle and shows the outcome.
+      state.status = "idle";
+      state.statusCaption = evt.status === "error" ? STATUS_CAPTIONS.error : "";
+      pollTranscriptOnce(evt.botId);
+    } else {
+      state.status = evt.status;
+      state.statusCaption = STATUS_CAPTIONS[evt.status] || "Working…";
+    }
     renderPouch();
   } else if (evt.type === "timeout" && isCurrent) {
     if (state.status !== "idle") {
@@ -340,9 +393,37 @@ function handleServerEvent(evt) {
       state.statusCaption = "";
       renderPouch();
     }
-  } else if (evt.type === "hello" || evt.type === "settings") {
+  } else if (evt.type === "hello" || evt.type === "settings" || evt.type === "resync") {
     refreshBootstrap();
+  } else if (evt.type === "interruption") {
+    if (evt.action === "missed") return setMissed({ count: evt.count });
+    if (evt.action === "quiet") return setMissed({ quiet: evt.quiet });
+    renderInterruption(evt);
   }
+}
+
+// The bridge's interruption engine (interruptions.mjs) ranks previews the way
+// Glance does — passive to urgent, with preemption and expiry. Only urgent ones
+// (a bot waiting on you) may take over the pouch; the rest keep their quiet
+// previews. Acking frees the engine so the next event can show.
+function renderInterruption(evt) {
+  const item = evt.item;
+  if (!item || evt.action !== "show") return;
+  // Only urgent ones (a bot waiting on you) change the pouch. Every urgent one is acked once it is
+  // reflected here: for another bot, its waiting state already shows on the closed notch, and an
+  // unacked urgent item would otherwise hold the engine (it never expires on its own).
+  if (item.priority !== "urgent") return;
+  const own = item.botId === state.selectedBotId;
+  if (own && !(state.result || state.drafting || state.copyText)) {
+    state.status = item.kind;
+    state.statusCaption = STATUS_CAPTIONS[item.kind] || "Needs your attention";
+    renderPouch();
+  }
+  apiFetch("/api/interruption/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ botId: item.botId })
+  }).catch(() => {});
 }
 
 function showDeferredReply() {
@@ -391,6 +472,7 @@ async function sendMessage(text) {
   if (sendRes.status === "stopped") return;
   const stillWorking = sendRes.ok && sendRes.status !== "done" && sendRes.status !== "error";
   if (stillWorking) setWaiting(bot.id, startedMs);
+  else finishWork(bot.id, sendRes.ok && sendRes.status === "done" ? "done" : "failed");
   // The user moved on to another bot: its reply shows up there as unread.
   if (state.selectedBotId !== bot.id) {
     refreshBootstrap();
@@ -415,8 +497,8 @@ async function sendMessage(text) {
     return;
   }
 
-  state.status = sendRes.status; // "working" | "needs_approval"
-  state.statusCaption = sendRes.status === "needs_approval" ? "Waiting on your approval…" : "Working…";
+  state.status = sendRes.status; // "working" | "needs_approval" | …
+  state.statusCaption = STATUS_CAPTIONS[sendRes.status] || "Working…";
   renderPouch();
 
   startReplyPoll(bot.id);
@@ -453,7 +535,10 @@ async function pollTranscriptOnce(botId) {
       bot.unreadCount = res.entries.filter((e) => e.unread).length;
       bot.lastReplyPreview = res.entries.findLast((e) => e.role === "assistant")?.text.replace(/\s+/g, " ").trim().slice(0, 80) || "";
       noteUnread(bot, before);
-      if (!res.pending && !res.sending) bot.waitingSinceMs = null;
+      if (!res.pending && !res.sending && bot.waitingSinceMs) {
+        bot.waitingSinceMs = null;
+        if (!state.sends[botId]) finishWork(botId, res.entries.findLast((e) => e.role === "assistant")?.error ? "failed" : "done");
+      }
     }
     if (last && last.role === "assistant" && !res.sending && !isBusyWithText()) {
       state.status = res.pending ? "working" : "idle";
@@ -518,15 +603,20 @@ function endPeek() {
 }
 
 // The closed notch shows the previewed bot for a moment, otherwise the selected one.
+// While a bot works, the closed notch shows that bot instead (see renderActivity).
 function renderUnread() {
   const peeking = state.expanded ? null : findBot(state.peekBotId);
-  const bot = peeking || getSelectedBot();
+  const active = renderActivity();
+  renderBoardBadge();
+  renderMissedBadge();
+  const bot = peeking || active || getSelectedBot();
+  const ownColor = bot && bot !== getSelectedBot();
   const count = bot?.unreadCount || 0;
   dom.pouch.dataset.unread = String(count > 0);
   dom.pouch.dataset.peek = String(Boolean(peeking));
   dom.collapsedName.textContent = bot?.name || "MausBot Notch";
-  dom.collapsedMark.style.background = peeking ? botColor(bot) : "";
-  dom.collapsedUnread.style.background = peeking ? botColor(bot) : "";
+  dom.collapsedMark.style.background = ownColor ? botColor(bot) : "";
+  dom.collapsedUnread.style.background = ownColor ? botColor(bot) : "";
   dom.collapsedUnread.hidden = count === 0;
   dom.collapsedUnread.textContent = count > 99 ? "99+" : String(count);
   dom.collapsedPreview.hidden = count === 0;
@@ -541,6 +631,76 @@ function renderUnread() {
         return dot;
       })
   );
+}
+
+// ============================================================================
+// LIVE PROGRESS ON THE CLOSED NOTCH
+// "<Bot> working · N min" with a spinner while any bot owes a reply (the one asked most
+// recently, plus "+N" for the others), then ✅ or ⚠️ for the last one to finish. ✅ goes
+// away when the notch is opened or after DONE_SHOW_MS; ⚠️ stays until the notch is opened.
+// ============================================================================
+const DONE_SHOW_MS = 2 * 60 * 1000;
+const ACTIVITY_LABELS = { done: ["✅", "done"], failed: ["⚠️", "failed"], timeout: ["⚠️", "timed out"] };
+let activityTimer = null;
+
+function finishWork(botId, outcome) {
+  if (!findBot(botId) || state.stopping.has(botId)) return;
+  state.finished[botId] = { outcome, atMs: Date.now() };
+}
+
+function clearFinished() {
+  if (Object.keys(state.finished).length === 0) return;
+  state.finished = {};
+  renderUnread();
+}
+
+function formatMinutes(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  return minutes < 1 ? "<1 min" : `${minutes} min`;
+}
+
+// Draws the activity on the closed notch and returns the bot it is about, if any.
+function renderActivity() {
+  const now = Date.now();
+  const working = state.bots.filter((b) => waitingSince(b)).sort((a, b) => waitingSince(b) - waitingSince(a));
+  for (const b of working) delete state.finished[b.id];
+  let finished = null;
+  for (const [id, f] of Object.entries(state.finished)) {
+    const bot = findBot(id);
+    if (!bot || (f.outcome === "done" && now - f.atMs > DONE_SHOW_MS)) {
+      delete state.finished[id];
+    } else if (!finished || f.atMs > finished.atMs) {
+      finished = { bot, ...f };
+    }
+  }
+
+  const kind = state.expanded ? "none" : working.length ? "working" : finished ? finished.outcome : "none";
+  const bot = kind === "working" ? working[0] : kind === "none" ? null : finished.bot;
+  dom.pouch.dataset.activity = kind;
+  dom.collapsedActivity.hidden = kind === "none";
+  dom.collapsedActivity.style.setProperty("--activity-ink", bot ? botColor(bot) : "");
+  if (kind === "working") {
+    dom.collapsedActivityIcon.textContent = "";
+    dom.collapsedActivityText.textContent = `working · ${formatMinutes(now - waitingSince(bot))}`;
+    dom.collapsedActivityMore.hidden = working.length < 2;
+    dom.collapsedActivityMore.textContent = `+${working.length - 1}`;
+    dom.collapsedActivity.title = working.map((b) => `${b.name} working · ${formatMinutes(now - waitingSince(b))}`).join("\n");
+  } else if (bot) {
+    const [icon, text] = ACTIVITY_LABELS[kind];
+    dom.collapsedActivityIcon.textContent = icon;
+    dom.collapsedActivityText.textContent = text;
+    dom.collapsedActivityMore.hidden = true;
+    dom.collapsedActivity.title = `${bot.name}: ${text}`;
+  }
+
+  // Ticks only while something on the closed notch can change with time.
+  const ticking = kind === "working" || kind === "done";
+  if (ticking && !activityTimer) activityTimer = setInterval(renderUnread, 1000);
+  if (!ticking && activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
+  return bot;
 }
 
 // ============================================================================
@@ -584,6 +744,7 @@ async function stopWaiting() {
   const bot = getSelectedBot();
   if (!bot) return;
   dom.stopBtn.disabled = true;
+  state.stopping.add(bot.id);
   const res = await apiFetch(`/api/bot/${encodeURIComponent(bot.id)}/stop`, { method: "POST" })
     .then((r) => r.json())
     .catch((err) => ({ ok: false, error: err.message }));
@@ -591,7 +752,9 @@ async function stopWaiting() {
   if (res.ok) {
     delete state.sends[bot.id];
     setWaiting(bot.id, null);
+    delete state.finished[bot.id];
   }
+  state.stopping.delete(bot.id);
   if (state.selectedBotId !== bot.id) return;
   if (res.ok) stopReplyPoll();
   state.status = res.ok ? "idle" : "error";
@@ -897,8 +1060,270 @@ dom.eventBack.addEventListener("click", () => openEvent(null));
 dom.eventOpenLink.addEventListener("click", () => openEventLink(state.calendar.openId));
 dom.calendarPrivacy.addEventListener("click", () => postNativeMessage({ type: "openCalendarPrivacy" }));
 
+// ============================================================================
+// PROJECTS BOARD: "⚠️ N Needs you" on the closed notch; tap it for the cards with Approve.
+// The bridge reads the board (GET /api/board) about every 30 s. A board that doesn't answer
+// just hides the badge. Approve takes a second tap because it starts bot work.
+// ============================================================================
+const BOARD_POLL_MS = 30_000;
+const BOARD_CONFIRM_MS = 5000;
+const BOARD_STATUS_LABELS = { blocked: "Needs you", pending: "Pending approval" };
+let boardConfirmTimer = null;
+let boardReading = null;
+
+function refreshBoard() {
+  boardReading ??= apiFetch("/api/board")
+    .then((r) => r.json())
+    .catch((err) => ({ ok: false, error: err.message }))
+    .then((data) => {
+      const board = state.board;
+      if (data.ok && Array.isArray(data.cards)) {
+        Object.assign(board, { status: "ok", needsYou: data.needsYou || 0, cards: data.cards, error: "" });
+        const ids = new Set(data.cards.map((c) => c.id));
+        if (!ids.has(board.confirmId)) board.confirmId = null;
+        for (const id of Object.keys(board.errors)) if (!ids.has(id)) delete board.errors[id];
+      } else {
+        Object.assign(board, { status: "error", needsYou: 0, error: data.error || "Couldn't read the board." });
+      }
+    })
+    .finally(() => {
+      boardReading = null;
+      renderBoardBadge();
+      renderBoard();
+    });
+  return boardReading;
+}
+
+function renderBoardBadge() {
+  const count = state.board.needsYou;
+  const show = !state.expanded && count > 0;
+  dom.pouch.dataset.board = String(show);
+  dom.collapsedBoard.hidden = !show;
+  dom.collapsedBoardCount.textContent = count > 99 ? "99+" : String(count);
+  dom.collapsedBoard.title = `${count} card${count === 1 ? "" : "s"} on the projects board need${count === 1 ? "s" : ""} you`;
+}
+
+function openBoard() {
+  state.view = "board";
+  state.board.confirmId = null;
+  dom.boardList.dataset.shown = "";
+  if (!state.expanded) setExpanded(true);
+  renderPouch();
+  refreshBoard();
+}
+
+function boardRow(card) {
+  const board = state.board;
+  const row = document.createElement("div");
+  row.className = "board-card";
+  row.dataset.status = card.status;
+  row.dataset.id = card.id;
+  const title = document.createElement("span");
+  title.className = "board-card-title";
+  title.textContent = card.title;
+  const meta = document.createElement("span");
+  meta.className = "board-card-meta";
+  meta.textContent = [BOARD_STATUS_LABELS[card.status] || card.status, card.project, card.priority === "high" ? "high priority" : ""].filter(Boolean).join(" · ");
+  row.append(title, meta);
+  if (card.note) {
+    const note = document.createElement("span");
+    note.className = "board-card-note";
+    note.textContent = card.noteBy ? `${card.noteBy}: ${card.note}` : card.note;
+    row.append(note);
+  }
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.className = "chip chip-primary board-approve";
+  const confirming = board.confirmId === card.id;
+  approve.dataset.confirm = String(confirming);
+  approve.disabled = Boolean(board.busyId);
+  approve.textContent = board.busyId === card.id ? "Approving…" : confirming ? "Confirm: start work" : "Approve";
+  approve.title = confirming ? "Tap again: the board sends this card to MausBot and bot work starts" : "Approve this card (asks once more)";
+  approve.addEventListener("click", () => tapApprove(card.id));
+  row.append(approve);
+  if (board.errors[card.id]) {
+    const error = document.createElement("span");
+    error.className = "board-card-error";
+    error.textContent = `⚠️ ${board.errors[card.id]}`;
+    row.append(error);
+  }
+  return row;
+}
+
+async function tapApprove(id) {
+  const board = state.board;
+  if (board.busyId) return;
+  clearTimeout(boardConfirmTimer);
+  if (board.confirmId !== id) {
+    board.confirmId = id;
+    delete board.errors[id];
+    boardConfirmTimer = setTimeout(() => {
+      if (board.confirmId === id) board.confirmId = null;
+      renderBoard();
+    }, BOARD_CONFIRM_MS);
+    return renderBoard();
+  }
+  board.confirmId = null;
+  board.busyId = id;
+  renderBoard();
+  const res = await apiFetch("/api/board/approve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id })
+  })
+    .then((r) => r.json())
+    .catch((err) => ({ ok: false, error: err.message }));
+  board.busyId = null;
+  if (!res.ok) board.errors[id] = res.error || "The board didn't approve this card.";
+  await refreshBoard();
+}
+
+function renderBoard() {
+  const show = shownView() === "board";
+  dom.boardView.hidden = !show;
+  if (!show) return;
+  const { status, cards, error, needsYou, confirmId, busyId, errors } = state.board;
+  const pending = cards.length - needsYou;
+  dom.boardSummary.textContent = status === "ok" ? `${needsYou} need${needsYou === 1 ? "s" : ""} you · ${pending} pending` : "";
+  dom.boardRefresh.disabled = Boolean(boardReading);
+  // Rebuilt only when something changed, so a tap isn't lost to a redraw.
+  const key = JSON.stringify([status, error, cards, confirmId, busyId, errors]);
+  if (dom.boardList.dataset.shown === key) return;
+  dom.boardList.dataset.shown = key;
+  if (status === "ok" && cards.length) return dom.boardList.replaceChildren(...cards.map(boardRow));
+  const message = document.createElement("div");
+  message.className = "transcript-empty";
+  message.textContent = status === "loading" ? "Reading the board…" : status === "error" ? error : "Nothing on the board needs you.";
+  dom.boardList.replaceChildren(message);
+}
+
+dom.collapsedBoard.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openBoard();
+});
+dom.boardRefresh.addEventListener("click", () => refreshBoard());
+dom.boardClose.addEventListener("click", closeView);
+
+// ============================================================================
+// MISSED PREVIEWS: what the interruption engine couldn't show — bumped by a
+// more urgent one and expired while waiting, or held back during Focus /
+// screen sharing. Opening a bot (here or anywhere) reads its entries.
+// ============================================================================
+const MISSED_KIND_LABELS = {
+  reply: "Replied",
+  timeout: "Stopped waiting",
+  needs_approval: "Waited on your approval",
+  needs_input: "Waited on your input",
+  needs_permission: "Waited on your permission",
+  completed: "Done",
+  error: "Hit an error"
+};
+
+function setMissed({ count, quiet }) {
+  const missed = state.missed;
+  const before = missed.count;
+  if (typeof count === "number") missed.count = count;
+  if (typeof quiet === "boolean") missed.quiet = quiet;
+  renderMissedBadge();
+  if (shownView() !== "missed") return;
+  if (missed.count !== before) loadMissed();
+  else renderMissed();
+}
+
+function renderMissedBadge() {
+  const { count, quiet } = state.missed;
+  const show = !state.expanded && (count > 0 || quiet);
+  dom.pouch.dataset.missed = String(show);
+  dom.collapsedMissed.hidden = !show;
+  dom.collapsedMissedIcon.textContent = quiet ? "🌙" : "🔕";
+  dom.collapsedMissedCount.textContent = count > 0 ? (count > 99 ? "99+" : String(count)) : "";
+  dom.collapsedMissed.title = [
+    quiet ? "Focus or screen sharing: quiet previews wait here" : "",
+    count > 0 ? `${count} missed preview${count === 1 ? "" : "s"}` : ""
+  ].filter(Boolean).join(" · ");
+}
+
+function loadMissed() {
+  state.missed.status = state.missed.items.length ? state.missed.status : "loading";
+  return apiFetch("/api/missed")
+    .then((r) => r.json())
+    .catch(() => ({ ok: false }))
+    .then((data) => {
+      if (data.ok && Array.isArray(data.items)) {
+        Object.assign(state.missed, { status: "ok", items: data.items, count: data.items.length, quiet: Boolean(data.quiet) });
+      } else {
+        state.missed.status = "error";
+      }
+      renderMissedBadge();
+      renderMissed();
+    });
+}
+
+function openMissed() {
+  state.view = "missed";
+  dom.missedList.dataset.shown = "";
+  if (!state.expanded) setExpanded(true);
+  renderPouch();
+  loadMissed();
+}
+
+function missedRow(item) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "missed-item";
+  row.dataset.priority = item.priority;
+  const title = document.createElement("span");
+  title.className = "missed-item-title";
+  title.textContent = `${item.botName} · ${MISSED_KIND_LABELS[item.kind] || item.kind}`;
+  const time = document.createElement("span");
+  time.className = "missed-item-time";
+  time.textContent = new Date(item.atMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  row.append(title, time);
+  const detail = item.payload?.preview || item.payload?.note || (item.reason === "quiet" ? "Held during Focus" : "");
+  if (detail) {
+    const span = document.createElement("span");
+    span.className = "missed-item-detail";
+    span.textContent = detail;
+    row.append(span);
+  }
+  // Opening the bot reads every missed entry for it (the bridge clears them on select).
+  row.addEventListener("click", () => {
+    closeView();
+    selectBot(item.botId).then(() => loadMissed());
+  });
+  return row;
+}
+
+function renderMissed() {
+  const show = shownView() === "missed";
+  dom.missedView.hidden = !show;
+  if (!show) return;
+  const { status, items, quiet } = state.missed;
+  dom.missedSummary.textContent = quiet ? "Focus on: quiet previews wait here" : "";
+  dom.missedClear.disabled = items.length === 0;
+  const key = JSON.stringify([status, items.map((i) => i.id), quiet]);
+  if (dom.missedList.dataset.shown === key) return;
+  dom.missedList.dataset.shown = key;
+  if (status === "ok" && items.length) return dom.missedList.replaceChildren(...items.map(missedRow));
+  const message = document.createElement("div");
+  message.className = "transcript-empty";
+  message.textContent = status === "loading" ? "Reading…" : status === "error" ? "Couldn't read the missed list." : "Nothing missed.";
+  dom.missedList.replaceChildren(message);
+}
+
+dom.collapsedMissed.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openMissed();
+});
+dom.missedClear.addEventListener("click", async () => {
+  await apiFetch("/api/missed/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+  loadMissed();
+});
+dom.missedClose.addEventListener("click", closeView);
+
 // ← and →: another day in the calendar (← goes back from an event), another bot everywhere else.
 function arrow(delta) {
+  if (shownView() === "board" || shownView() === "missed") return;
   if (shownView() === "calendar" && shownEvent()) {
     if (delta < 0) openEvent(null);
   } else if (shownView() === "calendar") stepCalendar(delta);
@@ -1010,7 +1435,7 @@ window.addEventListener("keydown", (e) => {
   } else if (e.key === "ArrowRight") {
     e.preventDefault();
     arrow(1);
-  } else if (shownView() !== "calendar" && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+  } else if (!["calendar", "board", "missed"].includes(shownView()) && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     setTypingMode(true, e.key);
   }
@@ -1473,12 +1898,20 @@ async function refreshBootstrap() {
     if (!data.ok || !Array.isArray(data.bots)) return;
 
     const before = new Map(state.bots.map((b) => [b.id, b.unreadCount || 0]));
+    const wasWaiting = new Map(state.bots.filter((b) => waitingSince(b)).map((b) => [b.id, waitingSince(b)]));
     const signature = (bots) => JSON.stringify(bots.map((b) => [b.id, b.name, b.color, b.presets]));
     const rosterChanged = signature(state.bots) !== signature(data.bots);
 
     state.bots = data.bots;
     state.openOnReply = data.openOnReply;
+    if (typeof data.missedCount === "number") setMissed({ count: data.missedCount, quiet: Boolean(data.quiet) });
     for (const bot of state.bots) if (before.has(bot.id)) noteUnread(bot, before.get(bot.id));
+    // A wait that ended without an event (the reply was picked up by a transcript poll).
+    for (const bot of state.bots) {
+      if (!wasWaiting.has(bot.id) || waitingSince(bot)) continue;
+      const replied = (bot.lastReplyAtMs || 0) >= wasWaiting.get(bot.id);
+      finishWork(bot.id, !replied ? "timeout" : bot.lastReplyFailed ? "failed" : "done");
+    }
     if (!findBot(state.selectedBotId)) {
       state.selectedBotId = data.selectedBotId;
       state.status = "idle";
@@ -1511,6 +1944,8 @@ async function init() {
   postNativeMessage({ type: "requestNotchGeometry" });
   connectEvents();
   setInterval(refreshBootstrap, 8000);
+  refreshBoard();
+  setInterval(refreshBoard, BOARD_POLL_MS);
 }
 
 init();

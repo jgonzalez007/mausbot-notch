@@ -135,6 +135,12 @@ function option(value, label) {
 }
 
 const botForm = $("#bot-form");
+const ALERT_LABELS = {
+  default: "Default",
+  quiet: "Quiet: only when it waits on you",
+  important: "Important: replies stay 20 s",
+  urgent: "Urgent: replies stay until opened"
+};
 
 function openBotForm(bot) {
   editingBot = bot;
@@ -149,6 +155,8 @@ function openBotForm(bot) {
   f.key.value = "";
   f.key.placeholder = bot?.hasKey ? "Saved. Leave empty to keep it." : "";
   f.color.value = bot?.color || "cyan";
+  f.alerts.replaceChildren(...settings.alertLevels.map((a) => option(a, ALERT_LABELS[a] || a)));
+  f.alerts.value = bot?.alerts || "default";
   $("#bot-remove").hidden = !bot;
   resetConfirm($("#bot-remove"));
   say(messageIn(botForm), "");
@@ -363,7 +371,7 @@ $("#hotkey-reset").addEventListener("click", () => {
   setHotkey(DEFAULT_HOTKEY);
 });
 
-for (const [id, name] of [["#double-command", "doubleCommand"], ["#open-on-reply", "openOnReply"]]) {
+for (const [id, name] of [["#double-command", "doubleCommand"], ["#open-on-reply", "openOnReply"], ["#respect-focus", "respectFocus"]]) {
   $(id).addEventListener("change", async (e) => {
     const on = e.target.checked;
     const res = await api("/preferences", { [name]: on });
@@ -395,13 +403,14 @@ function render() {
       listItem({ title: preset.name, detail: preset.botId ? botName(preset.botId) : "All bots", onClick: () => openPresetForm(preset) })
     )
   );
-  const { hotkey, doubleCommand, openOnReply } = settings.preferences;
+  const { hotkey, doubleCommand, openOnReply, respectFocus } = settings.preferences;
   if (!recording) {
     $("#hotkey-label").textContent = hotkeyLabel(hotkey);
     $("#hotkey-record").textContent = "Change";
   }
   $("#double-command").checked = doubleCommand;
   $("#open-on-reply").checked = openOnReply;
+  $("#respect-focus").checked = respectFocus;
 }
 
 const loaded = await api("");

@@ -20,7 +20,7 @@ echo "[release] MausBot Notch v$VERSION"
 rm -rf "$APP_BUNDLE" "$DIST_DIR" "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/app" "$BUILD_DIR"
 cp "$ROOT_DIR/macos/Info.plist" "$CONTENTS_DIR/Info.plist"
-cp "$ROOT_DIR/server.mjs" "$ROOT_DIR/settings.mjs" "$RESOURCES_DIR/app/"
+cp "$ROOT_DIR/server.mjs" "$ROOT_DIR/settings.mjs" "$ROOT_DIR/interruptions.mjs" "$RESOURCES_DIR/app/"
 cp "$ROOT_DIR/package.json" "$RESOURCES_DIR/app/package.json"
 cp -R "$ROOT_DIR/public" "$RESOURCES_DIR/app/public"
 

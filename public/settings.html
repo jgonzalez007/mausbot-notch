@@ -28,6 +28,8 @@
           <label>Bot id <input name="id" maxlength="100" spellcheck="false" /></label>
           <label>Key <input name="key" type="password" maxlength="500" autocomplete="off" /></label>
           <label>Color <select name="color"></select></label>
+          <label>Alerts <select name="alerts"></select></label>
+          <p class="hint">How loudly this bot's replies show on the closed notch. A bot waiting on you always breaks through.</p>
           <p class="message" role="status"></p>
           <div class="actions">
             <button id="bot-save" type="submit" class="primary">Save</button>
@@ -89,6 +91,7 @@
           </div>
           <label class="check"><input id="double-command" type="checkbox" /> <span>Double-tap ⌘ drafts a reply to what's on screen</span></label>
           <label class="check"><input id="open-on-reply" type="checkbox" /> <span>Open the notch when the selected bot replies<small>Off: the closed notch shows a preview and a count.</small></span></label>
+          <label class="check"><input id="respect-focus" type="checkbox" /> <span>Hold quiet previews during Focus or screen sharing<small>They wait in the notch's Missed list. Bots waiting on you still show. Reading Focus needs Full Disk Access for MausBot Notch; or add a Shortcuts Focus automation that calls /api/quiet.</small></span></label>
           <p id="general-message" class="message" role="status"></p>
         </div>
       </section>

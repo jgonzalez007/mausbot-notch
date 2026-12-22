@@ -82,6 +82,79 @@ try {
     await sleep(100);
   }
 
+  // --- Projects board: badge count and approve, against a fake board ---
+  const cards = () => [
+    { id: "nb1", title: "Turn on Accessibility", status: "blocked", project: "MausBot Notch", priority: "high", log: [{ by: "MausBot", text: "Created" }, { by: "MausBot", text: "Needs you" }] },
+    { id: "p1", title: "Pending one", status: "pending", project: "Rentals", log: [{ by: "Jose", text: "Created" }] },
+    { id: "d1", title: "Done one", status: "done", log: [] },
+    { id: "nb2", title: "Second blocked", status: "blocked", log: [] },
+    { id: "stuck", title: "Board refuses", status: "pending", log: [] },
+    { id: "stuckb", title: "Blocked and refused", status: "blocked", log: [] }
+  ];
+  const board = { tasks: cards(), calls: [] };
+  const boardApi = await listen((req, res, body) => {
+    board.calls.push(`${req.method} ${req.url}${body ? ` ${JSON.stringify(body)}` : ""}`);
+    if (req.url === "/api/tasks") return json(res, 200, board.tasks);
+    const [, , , id, action] = req.url.split("/");
+    const t = board.tasks.find((x) => x.id === id);
+    if (!t) return json(res, 404, { error: "not found" });
+    if (!action) return json(res, 200, t);
+    if (action === "update") { t.status = body.status; t.log.push({ by: body.by, text: body.note }); return json(res, 200, t); }
+    if (action === "approve") {
+      if (id.startsWith("stuck") || t.status !== "pending") return json(res, 409, { error: "only pending tasks can be approved" });
+      t.status = "approved"; t.log.push({ by: body.by, text: "Approved" }); return json(res, 200, t);
+    }
+    json(res, 404, { error: "unknown action" });
+  });
+  fs.writeFileSync(CONFIG, JSON.stringify({ ...JSON.parse(fs.readFileSync(CONFIG, "utf8")), boardUrl: boardApi.url }));
+  const read = await api("/api/board").then((r) => r.json());
+  assert.equal(read.ok, true);
+  assert.equal(read.needsYou, 3);
+  assert.deepEqual(read.cards.map((c) => [c.id, c.status]), [["nb1", "blocked"], ["nb2", "blocked"], ["stuckb", "blocked"], ["p1", "pending"], ["stuck", "pending"]]);
+  assert.deepEqual(read.cards[0], { id: "nb1", title: "Turn on Accessibility", project: "MausBot Notch", status: "blocked", priority: "high", note: "Needs you", noteBy: "MausBot" });
+  ok("the board badge counts Needs-you cards and lists them before Pending approval");
+
+  board.calls = [];
+  let approved = await post("/api/board/approve", { id: "nb1" });
+  assert.equal(approved.ok, true);
+  assert.equal(approved.card.status, "approved");
+  assert.deepEqual(board.calls, [
+    "GET /api/tasks/nb1",
+    'POST /api/tasks/nb1/update {"by":"Jose","status":"pending","note":"Moved by hand: Needs you → Pending approval"}',
+    'POST /api/tasks/nb1/approve {"by":"Jose"}'
+  ]);
+  ok("approving a Needs-you card moves it to Pending by hand, then approves it as Jose");
+
+  board.calls = [];
+  approved = await post("/api/board/approve", { id: "p1" });
+  assert.equal(approved.ok, true);
+  assert.deepEqual(board.calls, ["GET /api/tasks/p1", 'POST /api/tasks/p1/approve {"by":"Jose"}']);
+  assert.equal((await api("/api/board").then((r) => r.json())).needsYou, 2);
+  ok("a Pending card is approved directly, and the count follows the board");
+
+  board.calls = [];
+  assert.match((await post("/api/board/approve", { id: "stuck" })).error, /Board said 409: only pending tasks can be approved/);
+  assert.match((await post("/api/board/approve", { id: "d1" })).error, /already done/);
+  assert.match((await post("/api/board/approve", { id: "stuckb" })).error, /Board said 409/);
+  assert.equal(board.tasks.find((t) => t.id === "stuckb").status, "blocked");
+  assert.equal(board.tasks.find((t) => t.id === "stuckb").log.at(-1).text, "Approve failed; moved back to Needs you");
+  assert.match((await post("/api/board/approve", { id: "gone" })).error, /Board said 404: not found/);
+  assert.ok(!board.calls.some((c) => c.startsWith("POST /api/tasks/d1")), "a done card is never posted to");
+  for (const id of ["../tasks", "a/b", "", 7, null]) {
+    const before = board.calls.length;
+    assert.match((await post("/api/board/approve", { id })).error, /isn't a board card id/);
+    assert.equal(board.calls.length, before);
+  }
+  ok("the board's own error text comes back, a refused card goes back to Needs you, and odd ids never reach the board");
+
+  boardApi.server.closeAllConnections();
+  await new Promise((r) => boardApi.server.close(r));
+  const down = await api("/api/board").then((r) => r.json());
+  assert.equal(down.ok, false);
+  assert.match(down.error, /isn't answering/);
+  ok("a board that is down answers ok:false instead of hanging");
+  writeConfig({ openaiUrl: `${modelApi.url}/v1`, model: "m" });
+
   // --- Polling ---
   bot.onGet = (res) => json(res, 202, { status: "working", thread: "t1" });
   setPending();
@@ -331,9 +404,46 @@ try {
   for (const hotkey of ["Command+C", "N", "Option+Nope", "", 7, null, "Option+Space\n"]) await refuses("preferences", { hotkey });
   await refuses("preferences", { openOnReply: "yes" });
   const prefs = (await change("preferences", { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true })).preferences;
-  assert.deepEqual(prefs, { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true });
+  assert.deepEqual(prefs, { hotkey: "Control+Option+N", doubleCommand: false, openOnReply: true, respectFocus: true });
   assert.equal((await api("/api/bootstrap").then((r) => r.json())).openOnReply, true);
+  await refuses("preferences", { respectFocus: "yes" });
   ok("preferences are checked and saved");
+
+  // --- Focus / screen sharing holds quiet previews in the Missed list ---
+  assert.equal((await post("/api/quiet", { source: "nope", on: true })).ok, false);
+  assert.equal((await post("/api/quiet", { source: "focus", on: "yes" })).ok, false);
+  const noToken = await fetch(`${BASE}/api/quiet`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: "focus", on: true }) });
+  assert.equal(noToken.status, 401);
+  assert.equal((await post("/api/quiet", { source: "focus", on: true })).quiet, true);
+  await post("/api/notify", { botId: "b", text: "held while in Focus" });
+  let missed = await api("/api/missed").then((r) => r.json());
+  assert.equal(missed.quiet, true);
+  assert.equal(missed.items[0].reason, "quiet");
+  assert.equal(typeof missed.items[0].botName, "string");
+  assert.equal(missed.items[0].payload.preview, "held while in Focus");
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).missedCount, missed.items.length);
+  await post("/api/notify", { botId: "b", status: "needs_input" });
+  missed = await api("/api/missed").then((r) => r.json());
+  assert.ok(missed.items.every((m) => m.kind !== "needs_input"), "a bot waiting on you is never held back");
+  await change("preferences", { respectFocus: false });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, false, "turning the preference off ends quiet at once");
+  await change("preferences", { respectFocus: true });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, true);
+  await post("/api/quiet", { source: "focus", on: false });
+  assert.equal((await api("/api/bootstrap").then((r) => r.json())).quiet, false);
+  await post("/api/select-bot", { botId: "b" });
+  assert.equal((await api("/api/missed").then((r) => r.json())).items.length, 0, "opening the bot reads its missed entries");
+  assert.equal((await post("/api/missed/clear", {})).missedCount, 0);
+  const sb = (await api("/api/settings").then((r) => r.json())).bots.find((x) => x.id === "b");
+  await refuses("bot/save", { ...sb, key: "", alerts: "loud" }, /alert levels/);
+  const loud = (await change("bot/save", { ...sb, key: "", alerts: "urgent" })).bots.find((x) => x.id === "b");
+  assert.equal(loud.alerts, "urgent");
+  assert.equal(JSON.parse(fs.readFileSync(CONFIG, "utf8")).bots.find((x) => x.id === "b").alerts, "urgent");
+  const plain = (await change("bot/save", { ...sb, key: "", alerts: "default" })).bots.find((x) => x.id === "b");
+  assert.equal(plain.alerts, "default");
+  assert.equal("alerts" in JSON.parse(fs.readFileSync(CONFIG, "utf8")).bots.find((x) => x.id === "b"), false);
+  ok("a bot's alert level is checked and saved; default leaves config.json clean");
+  ok("Focus holds quiet previews in Missed, urgent ones still show, opening the bot reads them");
 
   for (const broken of ["{ not json", "[]", "null", '{"bots":{}}', '{"bots":[null]}']) {
     fs.writeFileSync(CONFIG, broken);

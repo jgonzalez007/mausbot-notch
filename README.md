@@ -211,11 +211,40 @@ Double-⌘ needs these, in System Settings → Privacy & Security:
   screen. If MausBot Notch isn't in the list, click **+** and pick `MausBot Notch.app`, then quit
   and reopen the notch.
 
-Without an Apple Developer certificate the app is signed ad-hoc, and macOS ties these permissions
-to that exact build. **After every rebuild, remove MausBot Notch from each list in System Settings →
-Privacy & Security (–) and turn it on again**, even if the switch still looks on. Launching
-without rebuilding (`./scripts/launch.sh`) keeps the permissions. An "Apple Development" or
-"Developer ID" certificate in your keychain is picked up automatically and keeps them across rebuilds.
+**Keep permissions across rebuilds.** An ad-hoc signature changes with every build, and macOS ties
+these permissions to the exact build: after a rebuild the switches still look on but no longer
+apply. Create a stable local signing identity once and `scripts/build-mac-app.sh` uses it
+automatically (CI and machines without it still sign ad-hoc):
+
+```bash
+cat > /tmp/notch-cert.cnf <<'CNF'
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=MausBot Notch Local Signing
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+CNF
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/k.pem -out /tmp/c.pem -config /tmp/notch-cert.cnf
+openssl pkcs12 -export -legacy -inkey /tmp/k.pem -in /tmp/c.pem -name "MausBot Notch Local Signing" -out /tmp/id.p12 -passout pass:temp
+security import /tmp/id.p12 -k ~/Library/Keychains/login.keychain-db -P temp -T /usr/bin/codesign
+rm /tmp/k.pem /tmp/c.pem /tmp/id.p12 /tmp/notch-cert.cnf
+```
+
+The first build asks "codesign wants to access key": enter your login password and choose
+**Always Allow**. Then clear the stale approvals from the ad-hoc builds and approve once more:
+
+```bash
+for s in Accessibility ScreenCapture Calendar ListenEvent; do tccutil reset $s com.jgonzalez007.mausbot-notch; done
+```
+
+An "Apple Development" or "Developer ID" certificate in your keychain is picked up first and
+keeps permissions too. Without any of these, remove MausBot Notch from each list in System
+Settings → Privacy & Security (–) after every rebuild and turn it on again.
 
 ## 🏗️ Architecture
 
@@ -291,6 +320,45 @@ The Bot API is outbound-only, so "inbound" is built in three layers:
    (`EventSource`; the launch token travels as a query parameter, since
    `EventSource` cannot send headers) and handles `reply`, `status` and
    `timeout` events per bot.
+
+Every one of these events also passes through an **interruption engine**
+(`interruptions.mjs`, modeled on [Glance](https://github.com/AKRISHNASRIKAR/Glance)):
+events are ranked passive → normal → important → urgent, identical events
+debounce for 8 seconds, a more urgent event preempts the preview on the closed
+notch, previews expire (urgent ones wait until you acknowledge them), and the
+notch returns to whatever it was showing before. A preempted preview goes
+back in line instead of being dropped. The notch receives them as
+`interruption` events; acknowledging posts `/api/interruption/ack`, and
+opening a bot acknowledges everything for it.
+
+**Missed list:** a preview that waited past its time, or arrived while quiet,
+is kept (newest first, up to 30). The closed notch shows `🔕 N`; tap it for
+the list, tap an entry to open that bot. `GET /api/missed`,
+`POST /api/missed/clear`.
+
+**Per-bot alerts** (Settings → Bots → Alerts): *Default*, *Quiet* (only when
+it waits on you), *Important* (replies stay 20 s) or *Urgent* (replies stay
+until opened). Saved as `"alerts"` on the bot in `config.json`. A bot waiting
+on your approval or input is always urgent.
+
+**Focus and screen sharing:** while Focus is on, a display is mirrored or a
+screen-share helper runs (Zoom, macOS Screen Sharing), non-urgent previews go
+straight to the Missed list and the closed notch shows `🌙`. Reading Focus
+needs Full Disk Access for MausBot Notch; without it, a Shortcuts Focus
+automation can POST `{"source":"shortcut","on":true}` to `/api/quiet` with the
+notify token. Turn it off in Settings → General.
+
+`/api/notify` accepts statuses `working`, `needs_approval`, `needs_input`,
+`needs_permission`, `completed` and `error`, plus an optional `note`
+(200 chars) — hook-style "needs input / completed" states for scripts and
+same-host instances, the way Glance drives its Claude screen from hooks.
+
+**Wake/relaunch re-sync:** the poller notices when the Mac slept (its timer
+lands far past due), re-checks pending threads at once, and asleep time does
+not eat the 30-minute pending window; a bridge relaunch re-checks them on
+start. The app also posts `/api/resync` when the Mac wakes. A Bot API
+`Retry-After` is still honoured across wakes. `POST /api/resync` does the same
+on demand.
 
 Note: a *hosted* OpenMausBot Cloud cannot reach your loopback bridge; layer 2
 only works for same-host/self-hosted setups. Fully proactive pings (the bot

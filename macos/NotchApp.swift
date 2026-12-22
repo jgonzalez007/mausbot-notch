@@ -75,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var launchAuthToken: String?
 
     private let bridgePort = 4799
+    private var quietMonitor: QuietMonitor?
     private lazy var notchPagesOnly = BridgePagesOnly(port: bridgePort)
     private lazy var settingsWindow = SettingsWindow(
         port: bridgePort,
@@ -142,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 self?.setupStatusItem()
                 self?.setupNotchPanel()
                 self?.setupEventMonitors()
+                self?.startQuietMonitor()
             }
         }
 
@@ -151,6 +153,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+    }
+
+    /// Focus / screen sharing → quiet previews, and a re-sync after the Mac wakes (QuietMonitor.swift).
+    private func startQuietMonitor() {
+        let monitor = QuietMonitor(port: bridgePort) { [weak self] in self?.resolveLaunchAuthToken() }
+        monitor.start(workspaceCenter: NSWorkspace.shared.notificationCenter, wakeName: NSWorkspace.didWakeNotification)
+        quietMonitor = monitor
     }
 
     /// Double-⌘ listens for ⌘ presses in other apps, which macOS only delivers to apps

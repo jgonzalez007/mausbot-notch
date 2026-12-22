@@ -5,6 +5,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_OLLAMA_URL, SettingsError, configPresets, createSettings, presetsForBot } from "./settings.mjs";
+import { createInterruptionEngine, priorityForEvent, BOT_ALERT_LEVELS } from "./interruptions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -144,6 +145,57 @@ function broadcastEvent(event) {
   }
 }
 
+// ============================================================================
+// INTERRUPTION ENGINE (interruptions.mjs): every user-facing event also passes
+// through a priority-ranked queue — passive → normal → important → urgent,
+// identical events debounce, a more urgent one preempts the preview on the
+// closed notch, previews expire and the notch returns to its previous one.
+// Modeled on Glance's interruption engine (MIT, AKRISHNASRIKAR/Glance).
+// ============================================================================
+const interruptions = createInterruptionEngine({
+  emit: (e) => broadcastEvent({ type: "interruption", ...e })
+});
+const interruptionTick = setInterval(() => interruptions.tick(), 2000);
+interruptionTick.unref();
+
+// QUIET (Focus / screen sharing): while any source says quiet, non-urgent
+// previews go to the missed list instead of the notch. Sources: the native app
+// ("focus", "sharing") and a Shortcuts automation ("shortcut") holding the
+// notify token. Turned off entirely by the respectFocus preference.
+const QUIET_SOURCES = new Set(["focus", "sharing", "shortcut"]);
+const quietSources = new Map(); // source -> true
+function applyQuiet() {
+  const wanted = readConfig().respectFocus !== false && [...quietSources.values()].some(Boolean);
+  interruptions.setQuiet(wanted);
+}
+
+// Statuses a same-host hook or an OpenMausBot instance can push to /api/notify:
+// Glance drives its Claude screen from Claude Code hooks (working / needs input
+// / needs permission / completed); the same set drives the notch here.
+const NOTIFY_STATUSES = new Set(["working", "needs_approval", "needs_input", "needs_permission", "completed", "error"]);
+
+function announce(event) {
+  broadcastEvent(event);
+  if (!event || (event.type !== "reply" && event.type !== "status" && event.type !== "timeout")) return;
+  const status = event.type === "status" ? event.status : "";
+  interruptions.submit({
+    botId: event.botId,
+    kind: status || event.type,
+    priority: priorityForEvent(event, botAlertLevel(event.botId)),
+    payload: {
+      ...(event.preview ? { preview: event.preview } : {}),
+      ...(status ? { status } : {}),
+      ...(event.note ? { note: event.note } : {})
+    },
+    payloadKey: String(event.preview || status || event.type).slice(0, 80)
+  });
+}
+
+function botAlertLevel(botId) {
+  const level = findBotConfig(botId)?.alerts;
+  return BOT_ALERT_LEVELS.includes(level) ? level : "default";
+}
+
 function handleNotifyPayload(body, res, cors) {
   const botId = typeof body.botId === "string" ? body.botId.trim() : "";
   if (!botId) return sendJson(res, 400, { ok: false, error: "Missing botId" }, cors);
@@ -158,16 +210,26 @@ function handleNotifyPayload(body, res, cors) {
     entry.pending = false;
     entry.pendingSinceMs = null;
     event = { type: "reply", botId, preview: body.text.trim().slice(0, 120) };
-  } else if (body.status === "working" || body.status === "needs_approval") {
-    entry.pending = true;
-    entry.pendingSinceMs = Date.now();
-    event = { type: "status", botId, status: body.status };
+  } else if (typeof body.status === "string") {
+    const status = body.status.trim();
+    if (!NOTIFY_STATUSES.has(status)) {
+      return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval|needs_input|needs_permission|completed|error)" }, cors);
+    }
+    const note = typeof body.note === "string" && body.note.trim() ? body.note.trim().slice(0, 200) : "";
+    if (status === "completed" || status === "error") {
+      entry.pending = false;
+      entry.pendingSinceMs = null;
+    } else {
+      entry.pending = true;
+      entry.pendingSinceMs = Date.now();
+    }
+    event = { type: "status", botId, status, ...(note ? { note } : {}) };
   } else {
-    return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval)" }, cors);
+    return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval|needs_input|needs_permission|completed|error)" }, cors);
   }
 
   writeState(state);
-  broadcastEvent(event);
+  announce(event);
   return sendJson(res, 200, { ok: true }, cors);
 }
 
@@ -219,12 +281,20 @@ async function pollPendingBotOnce(bot, minGapMs) {
   freshEntry.pending = false;
   freshEntry.pendingSinceMs = null;
   freshEntry.backoffUntilMs = null;
-  pushMessage(freshEntry, "assistant", result.ok ? result.reply || "" : `⚠️ ${result.error}`);
+  pushMessage(freshEntry, "assistant", result.ok ? result.reply || "" : `⚠️ ${result.error}`, { error: !result.ok });
   writeState(fresh);
   return "reply";
 }
 
-async function pollPendingThreads() {
+let pollPass = null;
+function pollPendingThreads() {
+  pollPass ??= pollPendingThreadsOnce().finally(() => {
+    pollPass = null;
+  });
+  return pollPass;
+}
+
+async function pollPendingThreadsOnce() {
   for (const bot of readConfig().bots) {
     const state = readState();
     const entry = state.bots[bot.id];
@@ -234,29 +304,65 @@ async function pollPendingThreads() {
       entry.pending = false;
       entry.pendingSinceMs = null;
       writeState(state);
-      broadcastEvent({ type: "timeout", botId: bot.id });
+      announce({ type: "timeout", botId: bot.id });
       continue;
     }
 
     if ((await pollPendingBot(bot, BACKGROUND_POLL_GAP_MS)) === "reply") {
       const last = readState().bots[bot.id]?.messages.at(-1);
-      broadcastEvent({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120) });
+      announce({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120), failed: Boolean(last?.error) });
     }
   }
 }
 
+// A timer that was due pollIntervalMs ago lands hours later only if the Mac
+// slept (Glance re-syncs after sleep/wake instead of trusting notifications
+// that were dropped across it). On wake we re-check pending threads at once and
+// give the asleep time back, so it does not eat the 30-minute pending window.
+const WAKE_DRIFT_GRACE_MS = 5 * 60 * 1000;
+
+async function resyncPendingThreads(reason, sleptMs = 0) {
+  const state = readState();
+  let changed = false;
+  for (const [botId, entry] of Object.entries(state.bots)) {
+    if (!entry.pending) continue;
+    // A poll already in flight answers sooner than a new one, and moving pendingSinceMs under it
+    // would make it throw its reply away (it checks the wait it polled for is still the same).
+    if (pollsInFlight.has(botId)) continue;
+    entry.lastPollAtMs = null; // check now, not at the next cadence tick
+    // backoffUntilMs stays: a 429 / Retry-After from the Bot API is honoured across wakes and relaunches.
+    if (sleptMs > 0 && entry.pendingSinceMs) entry.pendingSinceMs += sleptMs;
+    changed = true;
+  }
+  if (changed) writeState(state);
+  broadcastEvent({ type: "resync", reason });
+  try {
+    await pollPendingThreads();
+  } catch (err) {
+    console.error("[mausbot-notch] Resync poll error:", err.message);
+  }
+}
+
 let pollTimer = null;
+let pollDueMs = 0;
 function scheduleBackgroundPoll() {
   if (pollTimer) return;
+  const intervalMs = pollIntervalMs();
+  pollDueMs = Date.now() + intervalMs;
   pollTimer = setTimeout(async () => {
     pollTimer = null;
+    const driftMs = Date.now() - pollDueMs;
     try {
-      await pollPendingThreads();
+      if (driftMs > WAKE_DRIFT_GRACE_MS) {
+        await resyncPendingThreads("wake", driftMs);
+      } else {
+        await pollPendingThreads();
+      }
     } catch (err) {
       console.error("[mausbot-notch] Background poll error:", err.message);
     }
     scheduleBackgroundPoll();
-  }, pollIntervalMs());
+  }, intervalMs);
 }
 
 function validateHostAndOrigin(req) {
@@ -349,13 +455,15 @@ function botState(state, botId) {
   return state.bots[botId];
 }
 
-function pushMessage(entry, role, text) {
+// error marks an assistant message that says the bot failed, so the notch can show ⚠️ instead of ✅.
+function pushMessage(entry, role, text, { error = false } = {}) {
   entry.messages.push({
     id: crypto.randomUUID(),
     role,
     text,
     timestampMs: Date.now(),
-    unread: role === "assistant"
+    unread: role === "assistant",
+    ...(error ? { error: true } : {})
   });
   if (entry.messages.length > MAX_MESSAGES_PER_BOT) {
     entry.messages.splice(0, entry.messages.length - MAX_MESSAGES_PER_BOT);
@@ -479,6 +587,83 @@ function modelSignal(res) {
 }
 
 // The pages never need anything from elsewhere, so text from a bot or the screen can't load or run it.
+// ============================================================================
+// PROJECTS BOARD: the MausBot kanban (default http://127.0.0.1:8787, or "boardUrl" in config.json).
+// The page can't call the board itself (another origin), so the bridge reads it and approves for it.
+// "Needs you" is status "blocked", "Pending approval" is "pending". The board only approves a
+// pending card, so a Needs-you card is first moved to Pending the way Jose does it by hand.
+// ============================================================================
+const DEFAULT_BOARD_URL = "http://127.0.0.1:8787";
+const BOARD_TIMEOUT_MS = 5000;
+const BOARD_CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const BOARD_STATUSES = ["blocked", "pending"];
+
+function boardUrl(pathname) {
+  const configured = readConfig().boardUrl;
+  const base = new URL(typeof configured === "string" && configured ? configured : DEFAULT_BOARD_URL);
+  if (base.protocol !== "http:" && base.protocol !== "https:") throw new Error("boardUrl must be an http(s) address");
+  return new URL(pathname, base);
+}
+
+// One board call; resolves to the parsed JSON or throws with the board's own error text.
+async function boardCall(pathname, body) {
+  let res;
+  try {
+    res = await fetch(boardUrl(pathname), {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(BOARD_TIMEOUT_MS)
+    });
+  } catch (err) {
+    throw new Error(`The board isn't answering (${err.cause?.code || err.name || err.message})`);
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Board said ${res.status}: ${data?.error || res.statusText}`);
+  return data;
+}
+
+function boardCard(task) {
+  const log = Array.isArray(task.log) ? task.log : [];
+  const last = log.at(-1);
+  return {
+    id: String(task.id),
+    title: String(task.title || "Untitled"),
+    project: String(task.project || ""),
+    status: task.status,
+    priority: String(task.priority || ""),
+    note: last ? String(last.text || "").slice(0, 200) : "",
+    noteBy: last ? String(last.by || "") : ""
+  };
+}
+
+async function readBoard() {
+  const tasks = await boardCall("/api/tasks");
+  if (!Array.isArray(tasks)) throw new Error("The board answered with something that isn't a card list");
+  const cards = tasks.filter((t) => t && BOARD_STATUSES.includes(t.status)).map(boardCard);
+  // Needs you first, then Pending approval; each in the board's own order.
+  cards.sort((a, b) => BOARD_STATUSES.indexOf(a.status) - BOARD_STATUSES.indexOf(b.status));
+  return { needsYou: cards.filter((c) => c.status === "blocked").length, cards };
+}
+
+async function approveBoardCard(id) {
+  if (typeof id !== "string" || !BOARD_CARD_ID.test(id)) throw new Error("That isn't a board card id");
+  const card = await boardCall(`/api/tasks/${id}`);
+  const moved = card.status === "blocked";
+  if (moved) {
+    await boardCall(`/api/tasks/${id}/update`, { by: "Jose", status: "pending", note: "Moved by hand: Needs you → Pending approval" });
+  } else if (card.status !== "pending") {
+    throw new Error(`This card is already ${card.status}`);
+  }
+  try {
+    return boardCard(await boardCall(`/api/tasks/${id}/approve`, { by: "Jose" }));
+  } catch (err) {
+    // A refused approve leaves the card where it was, not half-moved.
+    if (moved) await boardCall(`/api/tasks/${id}/update`, { by: "Jose", status: "blocked", note: "Approve failed; moved back to Needs you" }).catch(() => {});
+    throw err;
+  }
+}
+
 const PAGE_POLICY =
   "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -506,13 +691,19 @@ function getBootstrapData() {
       presets: presetsForBot(config, b.id),
       unreadCount: messages.filter((m) => m.unread).length,
       lastReplyPreview: String(lastReply?.text || "").replace(/\s+/g, " ").trim().slice(0, 80),
+      lastReplyFailed: Boolean(lastReply?.error),
+      lastReplyAtMs: lastReply?.timestampMs ?? null,
       waitingSinceMs: sendsInFlight.get(b.id)?.startedMs ?? (entry?.pending ? entry.pendingSinceMs || Date.now() : null)
     };
   });
   const selectedBotId = bots.some((b) => b.id === state.selectedBotId)
     ? state.selectedBotId
     : bots[0]?.id || null;
-  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true };
+  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true,
+    interruption: interruptions.current(),
+    missedCount: interruptions.missed().length,
+    quiet: interruptions.isQuiet()
+  };
 }
 
 // ============================================================================
@@ -884,7 +1075,10 @@ const settings = createSettings({
     Object.assign(entry, { thread: null, pending: false, pendingSinceMs: null, backoffUntilMs: null });
     writeState(state);
   },
-  onChange: () => broadcastEvent({ type: "settings" })
+  onChange: () => {
+    applyQuiet(); // respectFocus may have changed
+    broadcastEvent({ type: "settings" });
+  }
 });
 
 const server = http.createServer(async (req, res) => {
@@ -905,7 +1099,8 @@ const server = http.createServer(async (req, res) => {
   const isApiRoute = pathname === "/api" || pathname.startsWith("/api/");
 
   if (isApiRoute) {
-    const isNotifyRoute = pathname === "/api/notify";
+    // /api/quiet also takes the notify token, so a Shortcuts Focus automation can call it.
+    const isNotifyRoute = pathname === "/api/notify" || pathname === "/api/quiet";
     const isEventsRoute = pathname === "/api/events";
     // Query-param tokens are only consulted on the two routes that need them
     // (EventSource cannot send Authorization headers).
@@ -923,12 +1118,32 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getBootstrapData(), cors);
     }
 
+    if (req.method === "GET" && pathname === "/api/board") {
+      try {
+        return sendJson(res, 200, { ok: true, ...(await readBoard()) }, cors);
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err.message }, cors);
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/api/board/approve") {
+      const body = await readJsonBody(req);
+      try {
+        return sendJson(res, 200, { ok: true, card: await approveBoardCard(body?.id) }, cors);
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, error: err.message }, cors);
+      }
+    }
+
     if (req.method === "POST" && pathname === "/api/select-bot") {
       const body = await readJsonBody(req);
       if (!body.botId) return sendJson(res, 400, { ok: false, error: "Missing botId" }, cors);
       const state = readState();
       state.selectedBotId = body.botId;
       writeState(state);
+      // Opening a bot is looking at it: its alert and its missed entries are read.
+      interruptions.ack(String(body.botId));
+      interruptions.clearMissedForBot(String(body.botId));
       return sendJson(res, 200, { ok: true, selectedBotId: body.botId }, cors);
     }
 
@@ -1010,7 +1225,7 @@ const server = http.createServer(async (req, res) => {
           freshEntry.pending = false;
           freshEntry.pendingSinceMs = null;
         }
-        pushMessage(freshEntry, "assistant", `⚠️ ${result.error}`);
+        pushMessage(freshEntry, "assistant", `⚠️ ${result.error}`, { error: true });
         writeState(freshState);
         return sendJson(res, 200, { ok: true, status: "error" }, cors);
       }
@@ -1026,6 +1241,8 @@ const server = http.createServer(async (req, res) => {
       freshEntry.pending = true;
       freshEntry.pendingSinceMs = send.startedMs;
       writeState(freshState);
+      // A bot that stops to ask for approval is the most common urgent case: rank it like a hook would.
+      if (result.status === "needs_approval") announce({ type: "status", botId, status: "needs_approval" });
       return sendJson(res, 200, { ok: true, status: result.status }, cors);
     }
 
@@ -1040,6 +1257,7 @@ const server = http.createServer(async (req, res) => {
       entry.pending = false;
       entry.pendingSinceMs = null;
       writeState(state);
+      interruptions.clear(botId);
       return sendJson(res, 200, { ok: true }, cors);
     }
 
@@ -1108,6 +1326,44 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, pending: entry.pending, sending: sendsInFlight.has(botId), entries: entry.messages.slice(-MAX_MESSAGES_PER_BOT) }, cors);
     }
 
+    // The notch acknowledges the interruption on screen (tap, or opening that bot).
+    if (req.method === "POST" && pathname === "/api/interruption/ack") {
+      const body = await readJsonBody(req);
+      const acked = typeof body.botId === "string" && body.botId ? interruptions.ack(body.botId) : interruptions.ack();
+      return sendJson(res, 200, { ok: true, acked, current: interruptions.current() }, cors);
+    }
+
+    // Previews that were bumped, expired unseen or held back by Focus.
+    if (req.method === "GET" && pathname === "/api/missed") {
+      const names = new Map(readConfig().bots.map((b) => [b.id, b.name || b.id]));
+      const items = interruptions.missed().map((m) => ({ ...m, botName: names.get(m.botId) || m.botId }));
+      return sendJson(res, 200, { ok: true, quiet: interruptions.isQuiet(), items }, cors);
+    }
+
+    if (req.method === "POST" && pathname === "/api/missed/clear") {
+      const body = await readJsonBody(req);
+      const id = Number.isInteger(body?.id) ? body.id : null;
+      const cleared = interruptions.clearMissed(id);
+      return sendJson(res, 200, { ok: true, cleared, missedCount: interruptions.missed().length }, cors);
+    }
+
+    // Focus / screen sharing state from the app or a Shortcuts automation.
+    if (req.method === "POST" && pathname === "/api/quiet") {
+      const body = await readJsonBody(req);
+      const source = typeof body?.source === "string" ? body.source : "shortcut";
+      if (!QUIET_SOURCES.has(source)) return sendJson(res, 400, { ok: false, error: "source must be focus, sharing or shortcut" }, cors);
+      if (typeof body?.on !== "boolean") return sendJson(res, 400, { ok: false, error: "on must be true or false" }, cors);
+      quietSources.set(source, body.on);
+      applyQuiet();
+      return sendJson(res, 200, { ok: true, quiet: interruptions.isQuiet() }, cors);
+    }
+
+    // Wake/relaunch re-sync on demand: re-check pending threads right away.
+    if (req.method === "POST" && pathname === "/api/resync") {
+      await resyncPendingThreads("api");
+      return sendJson(res, 200, { ok: true }, cors);
+    }
+
     // Serve static files from public/
     const relPath = pathname === "/" ? "index.html" : pathname.slice(1);
     const safePath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, "");
@@ -1140,4 +1396,5 @@ server.listen(PORT, "127.0.0.1", () => {
   writeLaunchAuthToken();
   console.log(`[mausbot-notch] MausBot Notch bridge listening on http://127.0.0.1:${PORT}`);
   scheduleBackgroundPoll();
+  resyncPendingThreads("launch");
 });

@@ -86,6 +86,11 @@ body.browser-preview {
   --wing-width: 150px;
 }
 
+/* A bot working, or one that just finished: room for "working · N min", still in the menu bar. */
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) {
+  --wing-width: 150px;
+}
+
 /* A reply that just landed: wider wings for a few seconds, still closed. */
 .notch-pouch[data-expanded="false"][data-peek="true"] {
   --wing-width: 160px;
@@ -184,7 +189,9 @@ body.browser-preview {
 
 /* Breathing animation on the mark when working (matches expanded dot) */
 .notch-pouch[data-status="working"] .collapsed-mark,
-.notch-pouch[data-status="needs_approval"] .collapsed-mark {
+.notch-pouch[data-status="needs_approval"] .collapsed-mark,
+.notch-pouch[data-status="needs_input"] .collapsed-mark,
+.notch-pouch[data-status="needs_permission"] .collapsed-mark {
   animation: markBreathe 1.4s ease-in-out infinite;
 }
 
@@ -260,7 +267,9 @@ body.browser-preview {
 }
 
 .notch-pouch[data-status="working"] .collapsed-dot,
-.notch-pouch[data-status="needs_approval"] .collapsed-dot {
+.notch-pouch[data-status="needs_approval"] .collapsed-dot,
+.notch-pouch[data-status="needs_input"] .collapsed-dot,
+.notch-pouch[data-status="needs_permission"] .collapsed-dot {
   background: var(--bot-ink);
   animation: pulseDot 1.1s ease-in-out infinite;
 }
@@ -277,6 +286,201 @@ body.browser-preview {
 @keyframes pulseDot {
   0%, 100% { opacity: 0.35; transform: scale(0.9); }
   50% { opacity: 1; transform: scale(1.15); }
+}
+
+/* Live progress on the closed notch: spinner while working, ✅ / ⚠️ when done. */
+.collapsed-activity {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.collapsed-activity[hidden],
+.notch-pouch[data-expanded="true"] .collapsed-activity {
+  display: none !important;
+}
+
+.collapsed-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  border-top-color: var(--activity-ink, var(--bot-ink));
+  flex-shrink: 0;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.collapsed-activity-icon {
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.collapsed-activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.collapsed-activity-more {
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
+  font: 600 10px/14px -apple-system, BlinkMacSystemFont, sans-serif;
+  flex-shrink: 0;
+}
+
+.collapsed-activity-more[hidden],
+.notch-pouch:not([data-activity="working"]) .collapsed-spinner,
+.notch-pouch[data-activity="working"] .collapsed-activity-icon {
+  display: none;
+}
+
+.notch-pouch[data-activity="failed"] .collapsed-activity-text,
+.notch-pouch[data-activity="timeout"] .collapsed-activity-text {
+  color: #f87171;
+}
+
+/* The activity takes the clock's place, and a working bot's old reply preview and count step aside. */
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-clock,
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-dot,
+.notch-pouch[data-expanded="false"][data-activity="working"] .collapsed-unread,
+.notch-pouch[data-expanded="false"][data-activity="working"] .collapsed-preview {
+  display: none !important;
+}
+
+/* Projects board badge: "⚠️ N Needs you", hugging the notch on the right. */
+.collapsed-board {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+  font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.collapsed-board:hover {
+  background: rgba(251, 191, 36, 0.28);
+}
+
+.collapsed-board-icon {
+  font-size: 10px;
+}
+
+.collapsed-board[hidden],
+.notch-pouch[data-expanded="true"] .collapsed-board,
+.notch-pouch[data-expanded="false"]:not([data-activity="none"]) .collapsed-board-label {
+  display: none !important;
+}
+
+/* Missed previews chip: "🔕 N", or 🌙 while Focus / screen sharing holds previews. */
+.collapsed-missed {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.18);
+  color: #c4b5fd;
+  font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.collapsed-missed:hover {
+  background: rgba(167, 139, 250, 0.3);
+}
+
+.collapsed-missed-icon {
+  font-size: 10px;
+}
+
+.collapsed-missed[hidden],
+.notch-pouch[data-expanded="true"] .collapsed-missed {
+  display: none !important;
+}
+
+.notch-pouch[data-expanded="false"][data-missed="true"] {
+  --wing-width: 120px;
+}
+
+.missed-item {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 10px;
+  padding: 7px 10px;
+  border: 0;
+  border-left: 3px solid #a78bfa;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.missed-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.missed-item[data-priority="urgent"],
+.missed-item[data-priority="important"] {
+  border-left-color: #fbbf24;
+}
+
+.missed-item-title {
+  font-weight: 600;
+}
+
+.missed-item-time,
+.missed-item-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.missed-item-detail {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+/* Room for the badge beside the clock, and for the badge (count only) beside a working bot. */
+.notch-pouch[data-expanded="false"][data-board="true"] {
+  --wing-width: 172px;
+}
+
+.notch-pouch[data-expanded="false"][data-board="true"]:not([data-activity="none"]) {
+  --wing-width: 200px;
+}
+
+.notch-pouch[data-expanded="false"][data-board="true"][data-missed="true"] {
+  --wing-width: 208px;
+}
+
+.notch-pouch[data-expanded="false"][data-board="true"][data-missed="true"]:not([data-activity="none"]) {
+  --wing-width: 236px;
 }
 
 /* Collapsed pill clock: small, monospaced, subtle */
@@ -463,7 +667,9 @@ body.browser-preview {
 }
 
 .notch-pouch[data-status="working"] .idle-dots span,
-.notch-pouch[data-status="needs_approval"] .idle-dots span {
+.notch-pouch[data-status="needs_approval"] .idle-dots span,
+.notch-pouch[data-status="needs_input"] .idle-dots span,
+.notch-pouch[data-status="needs_permission"] .idle-dots span {
   background: var(--bot-ink);
   animation: idleBounce 0.9s ease-in-out infinite;
 }
@@ -613,6 +819,20 @@ body.browser-preview {
   height: 480px;
 }
 
+.notch-pouch[data-expanded="true"][data-view="board"],
+.notch-pouch[data-expanded="true"][data-view="missed"] {
+  width: 560px;
+  height: 400px;
+}
+
+.notch-pouch[data-view="missed"] .bot-title-block,
+.notch-pouch[data-view="missed"] .action-chips,
+.notch-pouch[data-view="missed"] .stop-area,
+.notch-pouch[data-view="missed"] .bottom-nav-row,
+.notch-pouch[data-view="board"] .bot-title-block,
+.notch-pouch[data-view="board"] .action-chips,
+.notch-pouch[data-view="board"] .stop-area,
+.notch-pouch[data-view="board"] .bottom-nav-row,
 .notch-pouch[data-view="transcript"] .bot-title-block,
 .notch-pouch[data-view="transcript"] .action-chips,
 .notch-pouch[data-view="calendar"] .bot-title-block,
@@ -930,4 +1150,63 @@ body.browser-preview {
   grid-column: 2;
   font-size: 10px;
   color: var(--text-muted);
+}
+
+/* Projects board list */
+.board-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.board-card {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 7px 10px;
+  border-left: 3px solid #fbbf24;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.board-card[data-status="pending"] {
+  border-left-color: rgba(255, 255, 255, 0.35);
+}
+
+.board-card-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.board-card-meta,
+.board-card-note {
+  grid-column: 1;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.board-card-note {
+  color: var(--text-muted);
+}
+
+.board-card-error {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: #f87171;
+  overflow-wrap: anywhere;
+}
+
+.board-approve {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  white-space: nowrap;
+}
+
+.board-approve[data-confirm="true"] {
+  background: #fbbf24;
 }
