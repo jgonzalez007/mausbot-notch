@@ -211,11 +211,40 @@ Double-⌘ needs these, in System Settings → Privacy & Security:
   screen. If MausBot Notch isn't in the list, click **+** and pick `MausBot Notch.app`, then quit
   and reopen the notch.
 
-Without an Apple Developer certificate the app is signed ad-hoc, and macOS ties these permissions
-to that exact build. **After every rebuild, remove MausBot Notch from each list in System Settings →
-Privacy & Security (–) and turn it on again**, even if the switch still looks on. Launching
-without rebuilding (`./scripts/launch.sh`) keeps the permissions. An "Apple Development" or
-"Developer ID" certificate in your keychain is picked up automatically and keeps them across rebuilds.
+**Keep permissions across rebuilds.** An ad-hoc signature changes with every build, and macOS ties
+these permissions to the exact build: after a rebuild the switches still look on but no longer
+apply. Create a stable local signing identity once and `scripts/build-mac-app.sh` uses it
+automatically (CI and machines without it still sign ad-hoc):
+
+```bash
+cat > /tmp/notch-cert.cnf <<'CNF'
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=MausBot Notch Local Signing
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+CNF
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/k.pem -out /tmp/c.pem -config /tmp/notch-cert.cnf
+openssl pkcs12 -export -legacy -inkey /tmp/k.pem -in /tmp/c.pem -name "MausBot Notch Local Signing" -out /tmp/id.p12 -passout pass:temp
+security import /tmp/id.p12 -k ~/Library/Keychains/login.keychain-db -P temp -T /usr/bin/codesign
+rm /tmp/k.pem /tmp/c.pem /tmp/id.p12 /tmp/notch-cert.cnf
+```
+
+The first build asks "codesign wants to access key": enter your login password and choose
+**Always Allow**. Then clear the stale approvals from the ad-hoc builds and approve once more:
+
+```bash
+for s in Accessibility ScreenCapture Calendar ListenEvent; do tccutil reset $s com.jgonzalez007.mausbot-notch; done
+```
+
+An "Apple Development" or "Developer ID" certificate in your keychain is picked up first and
+keeps permissions too. Without any of these, remove MausBot Notch from each list in System
+Settings → Privacy & Security (–) after every rebuild and turn it on again.
 
 ## 🏗️ Architecture
 
