@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: macos-15-intel # arm64 macOS runners lacked capacity; the build is universal either way
     steps:
       - uses: actions/checkout@v4
 
