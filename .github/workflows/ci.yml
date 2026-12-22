@@ -32,7 +32,9 @@ jobs:
 
   # Needs macOS: Swift build, signature, WebKit screen tests.
   mac:
-    runs-on: macos-15
+    # Apple-chip (arm64) macOS runners were out of capacity (jobs never picked up);
+    # the Intel pool is separate. Switch back to macos-15 once arm64 queues recover.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
