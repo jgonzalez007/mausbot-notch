@@ -5,6 +5,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_OLLAMA_URL, SettingsError, configPresets, createSettings, presetsForBot } from "./settings.mjs";
+import { createInterruptionEngine, priorityForEvent } from "./interruptions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -144,6 +145,41 @@ function broadcastEvent(event) {
   }
 }
 
+// ============================================================================
+// INTERRUPTION ENGINE (interruptions.mjs): every user-facing event also passes
+// through a priority-ranked queue — passive → normal → important → urgent,
+// identical events debounce, a more urgent one preempts the preview on the
+// closed notch, previews expire and the notch returns to its previous one.
+// Modeled on Glance's interruption engine (MIT, AKRISHNASRIKAR/Glance).
+// ============================================================================
+const interruptions = createInterruptionEngine({
+  emit: (e) => broadcastEvent({ type: "interruption", ...e })
+});
+const interruptionTick = setInterval(() => interruptions.tick(), 2000);
+interruptionTick.unref();
+
+// Statuses a same-host hook or an OpenMausBot instance can push to /api/notify:
+// Glance drives its Claude screen from Claude Code hooks (working / needs input
+// / needs permission / completed); the same set drives the notch here.
+const NOTIFY_STATUSES = new Set(["working", "needs_approval", "needs_input", "needs_permission", "completed", "error"]);
+
+function announce(event) {
+  broadcastEvent(event);
+  if (!event || (event.type !== "reply" && event.type !== "status" && event.type !== "timeout")) return;
+  const status = event.type === "status" ? event.status : "";
+  interruptions.submit({
+    botId: event.botId,
+    kind: status || event.type,
+    priority: priorityForEvent(event),
+    payload: {
+      ...(event.preview ? { preview: event.preview } : {}),
+      ...(status ? { status } : {}),
+      ...(event.note ? { note: event.note } : {})
+    },
+    payloadKey: String(event.preview || status || event.type).slice(0, 80)
+  });
+}
+
 function handleNotifyPayload(body, res, cors) {
   const botId = typeof body.botId === "string" ? body.botId.trim() : "";
   if (!botId) return sendJson(res, 400, { ok: false, error: "Missing botId" }, cors);
@@ -158,16 +194,26 @@ function handleNotifyPayload(body, res, cors) {
     entry.pending = false;
     entry.pendingSinceMs = null;
     event = { type: "reply", botId, preview: body.text.trim().slice(0, 120) };
-  } else if (body.status === "working" || body.status === "needs_approval") {
-    entry.pending = true;
-    entry.pendingSinceMs = Date.now();
-    event = { type: "status", botId, status: body.status };
+  } else if (typeof body.status === "string") {
+    const status = body.status.trim();
+    if (!NOTIFY_STATUSES.has(status)) {
+      return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval|needs_input|needs_permission|completed|error)" }, cors);
+    }
+    const note = typeof body.note === "string" && body.note.trim() ? body.note.trim().slice(0, 200) : "";
+    if (status === "completed" || status === "error") {
+      entry.pending = false;
+      entry.pendingSinceMs = null;
+    } else {
+      entry.pending = true;
+      entry.pendingSinceMs = Date.now();
+    }
+    event = { type: "status", botId, status, ...(note ? { note } : {}) };
   } else {
-    return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval)" }, cors);
+    return sendJson(res, 400, { ok: false, error: "Provide text or status (working|needs_approval|needs_input|needs_permission|completed|error)" }, cors);
   }
 
   writeState(state);
-  broadcastEvent(event);
+  announce(event);
   return sendJson(res, 200, { ok: true }, cors);
 }
 
@@ -234,29 +280,62 @@ async function pollPendingThreads() {
       entry.pending = false;
       entry.pendingSinceMs = null;
       writeState(state);
-      broadcastEvent({ type: "timeout", botId: bot.id });
+      announce({ type: "timeout", botId: bot.id });
       continue;
     }
 
     if ((await pollPendingBot(bot, BACKGROUND_POLL_GAP_MS)) === "reply") {
       const last = readState().bots[bot.id]?.messages.at(-1);
-      broadcastEvent({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120), failed: Boolean(last?.error) });
+      announce({ type: "reply", botId: bot.id, preview: String(last?.text || "").slice(0, 120), failed: Boolean(last?.error) });
     }
   }
 }
 
+// A timer that was due pollIntervalMs ago lands hours later only if the Mac
+// slept (Glance re-syncs after sleep/wake instead of trusting notifications
+// that were dropped across it). On wake we re-check pending threads at once and
+// give the asleep time back, so it does not eat the 30-minute pending window.
+const WAKE_DRIFT_GRACE_MS = 5 * 60 * 1000;
+
+async function resyncPendingThreads(reason, sleptMs = 0) {
+  const state = readState();
+  let changed = false;
+  for (const entry of Object.values(state.bots)) {
+    if (!entry.pending) continue;
+    entry.lastPollAtMs = null; // check now, not at the next cadence tick
+    entry.backoffUntilMs = null;
+    if (sleptMs > 0 && entry.pendingSinceMs) entry.pendingSinceMs += sleptMs;
+    changed = true;
+  }
+  if (changed) writeState(state);
+  broadcastEvent({ type: "resync", reason });
+  try {
+    await pollPendingThreads();
+  } catch (err) {
+    console.error("[mausbot-notch] Resync poll error:", err.message);
+  }
+}
+
 let pollTimer = null;
+let pollDueMs = 0;
 function scheduleBackgroundPoll() {
   if (pollTimer) return;
+  const intervalMs = pollIntervalMs();
+  pollDueMs = Date.now() + intervalMs;
   pollTimer = setTimeout(async () => {
     pollTimer = null;
+    const driftMs = Date.now() - pollDueMs;
     try {
-      await pollPendingThreads();
+      if (driftMs > WAKE_DRIFT_GRACE_MS) {
+        await resyncPendingThreads("wake", driftMs - intervalMs);
+      } else {
+        await pollPendingThreads();
+      }
     } catch (err) {
       console.error("[mausbot-notch] Background poll error:", err.message);
     }
     scheduleBackgroundPoll();
-  }, pollIntervalMs());
+  }, intervalMs);
 }
 
 function validateHostAndOrigin(req) {
@@ -593,7 +672,7 @@ function getBootstrapData() {
   const selectedBotId = bots.some((b) => b.id === state.selectedBotId)
     ? state.selectedBotId
     : bots[0]?.id || null;
-  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true };
+  return { ok: true, bots, selectedBotId, openOnReply: config.openOnReply === true, interruption: interruptions.current() };
 }
 
 // ============================================================================
@@ -1138,6 +1217,7 @@ const server = http.createServer(async (req, res) => {
       entry.pending = false;
       entry.pendingSinceMs = null;
       writeState(state);
+      interruptions.clear(botId);
       return sendJson(res, 200, { ok: true }, cors);
     }
 
@@ -1206,6 +1286,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, pending: entry.pending, sending: sendsInFlight.has(botId), entries: entry.messages.slice(-MAX_MESSAGES_PER_BOT) }, cors);
     }
 
+    // The notch acknowledges the interruption on screen (tap, or opening that bot).
+    if (req.method === "POST" && pathname === "/api/interruption/ack") {
+      const body = await readJsonBody(req);
+      const acked = typeof body.botId === "string" && body.botId ? interruptions.ack(body.botId) : interruptions.ack();
+      return sendJson(res, 200, { ok: true, acked, current: interruptions.current() }, cors);
+    }
+
+    // Wake/relaunch re-sync on demand: re-check pending threads right away.
+    if (req.method === "POST" && pathname === "/api/resync") {
+      await resyncPendingThreads("api");
+      return sendJson(res, 200, { ok: true }, cors);
+    }
+
     // Serve static files from public/
     const relPath = pathname === "/" ? "index.html" : pathname.slice(1);
     const safePath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, "");
@@ -1238,4 +1331,5 @@ server.listen(PORT, "127.0.0.1", () => {
   writeLaunchAuthToken();
   console.log(`[mausbot-notch] MausBot Notch bridge listening on http://127.0.0.1:${PORT}`);
   scheduleBackgroundPoll();
+  resyncPendingThreads("launch");
 });

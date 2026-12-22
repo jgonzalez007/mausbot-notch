@@ -325,15 +325,26 @@ function connectEvents() {
   }
 }
 
+const STATUS_CAPTIONS = {
+  working: "Working…",
+  needs_approval: "Waiting on your approval…",
+  needs_input: "Waiting on your input…",
+  needs_permission: "Waiting on your permission…",
+  completed: "Done",
+  error: "The bot hit an error"
+};
+
 function handleServerEvent(evt) {
   if (!evt || typeof evt !== "object" || !evt.type) return;
 
   const isCurrent = evt.botId ? evt.botId === state.selectedBotId : true;
   const wasWaiting = Boolean(waitingSince(findBot(evt.botId)));
-  if (evt.type === "status") setWaiting(evt.botId, findBot(evt.botId)?.waitingSinceMs || Date.now());
-  if (evt.type === "reply" || evt.type === "timeout") setWaiting(evt.botId, null);
+  const statusEnded = evt.type === "status" && (evt.status === "completed" || evt.status === "error");
+  if (evt.type === "status" && !statusEnded) setWaiting(evt.botId, findBot(evt.botId)?.waitingSinceMs || Date.now());
+  if (evt.type === "reply" || evt.type === "timeout" || statusEnded) setWaiting(evt.botId, null);
   if (evt.type === "reply" && wasWaiting) finishWork(evt.botId, evt.failed ? "failed" : "done");
   if (evt.type === "timeout" && wasWaiting) finishWork(evt.botId, "timeout");
+  if (statusEnded && wasWaiting) finishWork(evt.botId, evt.status === "error" ? "failed" : "done");
   if (evt.type === "status" || evt.type === "reply" || evt.type === "timeout") renderUnread();
 
   // Don't let bot events overwrite an open result card or a draft being written.
@@ -356,7 +367,7 @@ function handleServerEvent(evt) {
     refreshBootstrap();
   } else if (evt.type === "status" && isCurrent) {
     state.status = evt.status;
-    state.statusCaption = evt.status === "needs_approval" ? "Waiting on your approval…" : "Working…";
+    state.statusCaption = STATUS_CAPTIONS[evt.status] || "Working…";
     renderPouch();
   } else if (evt.type === "timeout" && isCurrent) {
     if (state.status !== "idle") {
@@ -364,9 +375,29 @@ function handleServerEvent(evt) {
       state.statusCaption = "";
       renderPouch();
     }
-  } else if (evt.type === "hello" || evt.type === "settings") {
+  } else if (evt.type === "hello" || evt.type === "settings" || evt.type === "resync") {
     refreshBootstrap();
+  } else if (evt.type === "interruption") {
+    renderInterruption(evt);
   }
+}
+
+// The bridge's interruption engine (interruptions.mjs) ranks previews the way
+// Glance does — passive to urgent, with preemption and expiry. Only urgent ones
+// (a bot waiting on you) may take over the pouch; the rest keep their quiet
+// previews. Acking frees the engine so the next event can show.
+function renderInterruption(evt) {
+  const item = evt.item;
+  if (!item || item.priority !== "urgent" || item.botId !== state.selectedBotId) return;
+  if (state.result || state.drafting || state.copyText) return;
+  state.status = item.kind;
+  state.statusCaption = STATUS_CAPTIONS[item.kind] || "Needs your attention";
+  renderPouch();
+  apiFetch("/api/interruption/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ botId: item.botId })
+  }).catch(() => {});
 }
 
 function showDeferredReply() {
@@ -440,8 +471,8 @@ async function sendMessage(text) {
     return;
   }
 
-  state.status = sendRes.status; // "working" | "needs_approval"
-  state.statusCaption = sendRes.status === "needs_approval" ? "Waiting on your approval…" : "Working…";
+  state.status = sendRes.status; // "working" | "needs_approval" | …
+  state.statusCaption = STATUS_CAPTIONS[sendRes.status] || "Working…";
   renderPouch();
 
   startReplyPoll(bot.id);

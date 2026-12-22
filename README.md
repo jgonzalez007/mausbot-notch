@@ -292,6 +292,24 @@ The Bot API is outbound-only, so "inbound" is built in three layers:
    `EventSource` cannot send headers) and handles `reply`, `status` and
    `timeout` events per bot.
 
+Every one of these events also passes through an **interruption engine**
+(`interruptions.mjs`, modeled on [Glance](https://github.com/AKRISHNASRIKAR/Glance)):
+events are ranked passive → normal → important → urgent, identical events
+debounce for 8 seconds, a more urgent event preempts the preview on the closed
+notch, previews expire (urgent ones wait until you acknowledge them), and the
+notch returns to whatever it was showing before. The notch receives them as
+`interruption` events; acknowledging posts `/api/interruption/ack`.
+
+`/api/notify` accepts statuses `working`, `needs_approval`, `needs_input`,
+`needs_permission`, `completed` and `error`, plus an optional `note`
+(200 chars) — hook-style "needs input / completed" states for scripts and
+same-host instances, the way Glance drives its Claude screen from hooks.
+
+**Wake/relaunch re-sync:** the poller notices when the Mac slept (its timer
+lands far past due), re-checks pending threads at once, and asleep time does
+not eat the 30-minute pending window; a bridge relaunch re-checks them on
+start. `POST /api/resync` does the same on demand.
+
 Note: a *hosted* OpenMausBot Cloud cannot reach your loopback bridge; layer 2
 only works for same-host/self-hosted setups. Fully proactive pings (the bot
 choosing to interrupt you) await a push channel upstream.
